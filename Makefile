@@ -1,0 +1,31 @@
+.PHONY: keys up down logs test-unit test-int test-e2e lint contracts
+
+keys:
+	uv run scripts/gen_keys.py
+
+up: keys
+	docker compose up -d --build --wait
+
+down:
+	docker compose down
+
+logs:
+	docker compose logs -f --tail=100
+
+test-unit:
+	uv run pytest -m unit
+
+test-int:
+	uv run pytest -m integration
+
+test-e2e:
+	uv run pytest -m e2e tests/e2e
+
+lint:
+	uv run ruff check .
+	uv run ruff format --check .
+	uv run mypy libs
+
+# Filled in by later tasks (event schema snapshot check)
+contracts:
+	uv run pytest -m unit -k contract

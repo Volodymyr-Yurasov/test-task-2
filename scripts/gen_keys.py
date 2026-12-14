@@ -1,0 +1,179 @@
+#!/usr/bin/env -S uv run
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["cryptography>=43"]
+# ///
+"""Generate local secrets into infra/secrets/ (idempotent; use --force to regenerate).
+
+Files:
+  jwt_key_1.pem, jwt_key_2.pem      RSA-2048 private keys (RS256 signing, JWKS rotation)
+  payments_hmac.key                 shared HMAC-SHA256 key for payment callbacks
+  db_<svc>_password                 Postgres role passwords (+ db_postgres_password superuser)
+  rabbit_<svc>_password             RabbitMQ passwords (+ rabbit_admin_password)
+  rabbitmq_definitions.json         RabbitMQ definitions with salted SHA-256 password hashes
+  client_<name>_secret              service-to-service OAuth client secrets
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import secrets
+from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+SECRETS_DIR = Path(__file__).resolve().parent.parent / "infra" / "secrets"
+DB_SERVICES = ["identity", "catalog", "orders", "payments", "notifications"]
+MQ_SERVICES = ["gateway", "identity", "catalog", "orders", "payments", "notifications"]
+CLIENTS = ["gateway", "orders", "payments", "notifications", "catalog", "ops"]
+
+
+def rabbit_hash(password: str) -> str:
+    """RabbitMQ rabbit_password_hashing_sha256: base64(salt(4) + sha256(salt + password))."""
+    salt = os.urandom(4)
+    return base64.b64encode(salt + hashlib.sha256(salt + password.encode()).digest()).decode()
+
+
+def write(name: str, content: str | bytes, force: bool) -> bool:
+    path = SECRETS_DIR / name
+    if path.exists() and not force:
+        return False
+    data = content.encode() if isinstance(content, str) else content
+    path.write_bytes(data)
+    # World-readable on purpose: files are bind-mounted into containers running as
+    # non-root users with differing uids. infra/secrets/ is gitignored, dev-only.
+    path.chmod(0o644)
+    return True
+
+
+def read(name: str) -> str:
+    return (SECRETS_DIR / name).read_text().strip()
+
+
+def rsa_pem() -> bytes:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
+def token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def definitions() -> dict:
+    perms = []
+    topic_perms = []
+    users = []
+    for svc in MQ_SERVICES:
+        users.append(
+            {
+                "name": svc,
+                "password_hash": rabbit_hash(read(f"rabbit_{svc}_password")),
+                "hashing_algorithm": "rabbit_password_hashing_sha256",
+                "tags": "",
+            }
+        )
+        own = rf"{svc}\..*"
+        exch = r"shopflow\.(events|retry)"
+        perms.append(
+            {
+                "user": svc,
+                "vhost": "/",
+                "configure": rf"^{own}$",
+                # write: own queues + publish to shopflow exchanges
+                "write": rf"^({own}|{exch})$",
+                # read: own queues + exchanges (binding a queue needs read on the exchange)
+                "read": rf"^({own}|{exch})$",
+            }
+        )
+        topic_perms.append(
+            {
+                "user": svc,
+                "vhost": "/",
+                "exchange": "shopflow.events",
+                # only payments may publish payment.* routing keys
+                "write": ".*" if svc == "payments" else r"^(?!payment\.).*$",
+                "read": ".*",
+            }
+        )
+    users.append(
+        {
+            "name": "admin",
+            "password_hash": rabbit_hash(read("rabbit_admin_password")),
+            "hashing_algorithm": "rabbit_password_hashing_sha256",
+            "tags": "administrator",
+        }
+    )
+    perms.append({"user": "admin", "vhost": "/", "configure": ".*", "write": ".*", "read": ".*"})
+    return {
+        "rabbit_version": "3.13.0",
+        "users": users,
+        "vhosts": [{"name": "/"}],
+        "permissions": perms,
+        "topic_permissions": topic_perms,
+        "parameters": [],
+        "global_parameters": [],
+        "policies": [],
+        "queues": [],
+        "bindings": [],
+        "exchanges": [
+            {
+                "name": "shopflow.events",
+                "vhost": "/",
+                "type": "topic",
+                "durable": True,
+                "auto_delete": False,
+                "internal": False,
+                "arguments": {},
+            },
+            {
+                # Delay/retry exchange: TTL-based retry queues dead-letter back to shopflow.events
+                "name": "shopflow.retry",
+                "vhost": "/",
+                "type": "direct",
+                "durable": True,
+                "auto_delete": False,
+                "internal": False,
+                "arguments": {},
+            },
+        ],
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--force", action="store_true", help="regenerate existing secrets")
+    force = ap.parse_args().force
+    SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    created: list[str] = []
+
+    def put(name: str, content: str | bytes) -> None:
+        if write(name, content, force):
+            created.append(name)
+
+    for n in (1, 2):
+        put(f"jwt_key_{n}.pem", rsa_pem())
+    put("payments_hmac.key", secrets.token_hex(32))
+    put("db_postgres_password", token())
+    for svc in DB_SERVICES:
+        put(f"db_{svc}_password", token())
+    for svc in [*MQ_SERVICES, "admin"]:
+        put(f"rabbit_{svc}_password", token())
+    for c in CLIENTS:
+        put(f"client_{c}_secret", token())
+    # Always rebuild definitions so hashes match the current passwords.
+    write("rabbitmq_definitions.json", json.dumps(definitions(), indent=2), True)
+    print(f"secrets dir: {SECRETS_DIR}")
+    print(f"created {len(created)} new file(s); definitions refreshed")
+
+
+if __name__ == "__main__":
+    main()
