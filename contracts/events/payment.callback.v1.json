@@ -1,0 +1,95 @@
+{
+  "$defs": {
+    "PaymentCallbackV1": {
+      "additionalProperties": false,
+      "description": "Asynchronous provider result, delivered to orders over the signed webhook.\n\nThe envelope's message_id is the callback_id (orders dedups on it).",
+      "properties": {
+        "amount_cents": {
+          "title": "Amount Cents",
+          "type": "integer"
+        },
+        "callback_id": {
+          "format": "uuid",
+          "title": "Callback Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "authorized",
+            "captured",
+            "failed",
+            "voided"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "order_id": {
+          "format": "uuid",
+          "title": "Order Id",
+          "type": "string"
+        },
+        "payment_id": {
+          "format": "uuid",
+          "title": "Payment Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "callback_id",
+        "payment_id",
+        "order_id",
+        "kind",
+        "amount_cents"
+      ],
+      "title": "PaymentCallbackV1",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "aggregate_id": {
+      "format": "uuid",
+      "title": "Aggregate Id",
+      "type": "string"
+    },
+    "aggregate_seq": {
+      "title": "Aggregate Seq",
+      "type": "integer"
+    },
+    "message_id": {
+      "format": "uuid",
+      "title": "Message Id",
+      "type": "string"
+    },
+    "occurred_at": {
+      "format": "date-time",
+      "title": "Occurred At",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/PaymentCallbackV1"
+    },
+    "producer": {
+      "title": "Producer",
+      "type": "string"
+    },
+    "type": {
+      "title": "Type",
+      "type": "string"
+    },
+    "version": {
+      "title": "Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "type",
+    "version",
+    "aggregate_id",
+    "aggregate_seq",
+    "producer",
+    "payload"
+  ],
+  "title": "EventEnvelope[PaymentCallbackV1]",
+  "type": "object"
+}

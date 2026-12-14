@@ -44,11 +44,13 @@ async def add_event(
     *,
     sink: str = "amqp",
     producer: str | None = None,
+    message_id: UUID | None = None,
 ) -> EventEnvelope[Any]:
     """Append an event to the outbox in the caller's transaction (never commits).
 
     The per-(aggregate, sink) counter is bumped with an atomic upsert; its row lock is held until
     the caller's transaction ends, which keeps `aggregate_seq` gap-free per aggregate.
+    `message_id` pins the envelope id (callbacks carry it as their callback_id).
     `producer` defaults to `BaseServiceSettings().service_name` (env SERVICE_NAME).
     """
     model = registry.EVENTS.get((event_type, version))
@@ -57,6 +59,7 @@ async def add_event(
     seq = (
         await session.execute(_NEXT_SEQ, {"aggregate_id": aggregate_id, "sink": sink})
     ).scalar_one()
+    extra: dict[str, Any] = {} if message_id is None else {"message_id": message_id}
     envelope = EventEnvelope[model](  # type: ignore[valid-type]
         type=event_type,
         version=version,
@@ -64,6 +67,7 @@ async def add_event(
         aggregate_seq=seq,
         producer=producer or BaseServiceSettings().service_name,
         payload=payload,  # validated against the registered payload model
+        **extra,
     )
     await session.execute(
         _INSERT,

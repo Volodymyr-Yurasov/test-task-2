@@ -209,6 +209,81 @@ services:
       - db_catalog_password
       - rabbit_catalog_password
 
+  payments-migrate:
+    build:
+      context: .
+      dockerfile: services/payments/Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    secrets:
+      - db_payments_password
+
+  payments-api:
+    build:
+      context: .
+      dockerfile: services/payments/Dockerfile
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+      JWKS_URL: http://identity-api:8000/.well-known/jwks.json
+    depends_on:
+      payments-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      identity-api:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    secrets:
+      - db_payments_password
+      - rabbit_payments_password
+    ports:
+      - "127.0.0.1:8004:8000"   # local debugging only; other services use the compose network
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  payments-worker:
+    build:
+      context: .
+      dockerfile: services/payments/Dockerfile
+    command: ["python", "-m", "payments.worker"]
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+      TOKEN_URL: http://identity-api:8000/oauth/token
+      ORDERS_CALLBACK_URL: http://orders-api:8000/internal/payments/callback
+    depends_on:
+      payments-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    stop_grace_period: 15s
+    secrets:
+      - db_payments_password
+      - rabbit_payments_password
+      - payments_hmac.key
+      - client_payments_secret
+
 volumes:
   pgdata:
   rabbitmq-data:
@@ -230,6 +305,10 @@ secrets:
     file: ./infra/secrets/db_notifications_password
   rabbit_catalog_password:
     file: ./infra/secrets/rabbit_catalog_password
+  rabbit_payments_password:
+    file: ./infra/secrets/rabbit_payments_password
+  payments_hmac.key:
+    file: ./infra/secrets/payments_hmac.key
   rabbitmq_definitions.json:
     file: ./infra/secrets/rabbitmq_definitions.json
   jwt_kek:

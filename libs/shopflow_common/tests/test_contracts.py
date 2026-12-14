@@ -100,6 +100,7 @@ def test_routing_key_and_registry() -> None:
         ("order.cancelled", 1),
         ("reservation.expired", 1),
         ("payment.refunded", 1),
+        ("payment.callback", 1),
     }
 
 

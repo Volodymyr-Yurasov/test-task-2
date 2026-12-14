@@ -12,7 +12,7 @@ from shopflow_common.events.orders import (
     OrderConfirmedV1,
     OrderCreatedV1,
 )
-from shopflow_common.events.payments import PaymentRefundedV1
+from shopflow_common.events.payments import PaymentCallbackV1, PaymentRefundedV1
 
 EVENTS: dict[tuple[str, int], type[BaseModel]] = {
     ("order.created", 1): OrderCreatedV1,
@@ -20,6 +20,7 @@ EVENTS: dict[tuple[str, int], type[BaseModel]] = {
     ("order.cancelled", 1): OrderCancelledV1,
     ("reservation.expired", 1): ReservationExpiredV1,
     ("payment.refunded", 1): PaymentRefundedV1,
+    ("payment.callback", 1): PaymentCallbackV1,
 }
 
 
