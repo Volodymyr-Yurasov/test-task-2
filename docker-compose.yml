@@ -137,6 +137,78 @@ services:
       retries: 20
       start_period: 5s
 
+  catalog-migrate:
+    build:
+      context: .
+      dockerfile: services/catalog/Dockerfile
+    # One-shot: schema migration, then idempotent demo seed (warehouses, products, stock).
+    command: ["sh", "-c", "alembic upgrade head && python -m catalog.seed_demo"]
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    secrets:
+      - db_catalog_password
+
+  catalog-api:
+    build:
+      context: .
+      dockerfile: services/catalog/Dockerfile
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+      JWKS_URL: http://identity-api:8000/.well-known/jwks.json
+    depends_on:
+      catalog-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      identity-api:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    secrets:
+      - db_catalog_password
+      - rabbit_catalog_password
+    ports:
+      - "127.0.0.1:8002:8000"   # local debugging only; other services use the compose network
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  catalog-worker:
+    build:
+      context: .
+      dockerfile: services/catalog/Dockerfile
+    command: ["python", "-m", "catalog.worker"]
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+    depends_on:
+      catalog-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    stop_grace_period: 15s
+    secrets:
+      - db_catalog_password
+      - rabbit_catalog_password
+
 volumes:
   pgdata:
   rabbitmq-data:
@@ -156,6 +228,8 @@ secrets:
     file: ./infra/secrets/db_payments_password
   db_notifications_password:
     file: ./infra/secrets/db_notifications_password
+  rabbit_catalog_password:
+    file: ./infra/secrets/rabbit_catalog_password
   rabbitmq_definitions.json:
     file: ./infra/secrets/rabbitmq_definitions.json
   jwt_kek:

@@ -1,0 +1,46 @@
+import pytest
+from catalog import admin, seed_demo
+from catalog_support import seed_world
+from sqlalchemy import text
+
+pytestmark = pytest.mark.integration
+
+
+async def test_admin_set_and_show_stock(engine, settings, capsys):
+    world = await seed_world(engine, {("a", "kyiv"): 10})
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE stock SET reserved = 4"))
+    p, w = world.products["a"], world.warehouses["kyiv"]
+    await admin.set_stock(engine, p, w, 25)
+    await admin.show_stock(engine, p)
+    out = capsys.readouterr().out
+    assert "kyiv" in out and "25" in out
+    async with engine.connect() as conn:
+        row = (await conn.execute(text("SELECT available, reserved FROM stock"))).one()
+    assert tuple(row) == (25, 0)
+
+
+async def test_seed_demo_is_idempotent(engine, settings):
+    async with engine.begin() as conn:
+        await conn.execute(
+            text("TRUNCATE reservation_items, reservations, stock, products, warehouses CASCADE")
+        )
+    from shopflow_common.db import session_factory
+
+    sf = session_factory(engine)
+    first = await seed_demo.run_seed(sf)
+    async with engine.begin() as conn:
+        await conn.execute(text("UPDATE stock SET available = 1"))
+    second = await seed_demo.run_seed(sf)
+    assert first == second
+    async with engine.connect() as conn:
+        counts = (
+            await conn.execute(
+                text(
+                    "SELECT (SELECT count(*) FROM warehouses), (SELECT count(*) FROM products),"
+                    " (SELECT count(*) FROM stock), (SELECT max(available) FROM stock)"
+                )
+            )
+        ).one()
+    assert counts[0] == 3 and counts[1] == 5
+    assert counts[3] == 1  # re-seeding never overwrites existing stock
