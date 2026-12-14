@@ -339,3 +339,64 @@ async def test_client_retries_once_on_401() -> None:
     client2 = make_client("http://catalog", stc, transport=httpx.MockTransport(always_401))
     assert (await client2.get("/p")).status_code == 401
     assert len(seen) == 2
+
+
+async def test_cancelled_leader_does_not_starve_waiters() -> None:
+    k1 = generate_rsa_keypair()
+    server = FakeJwksServer((k1.public_key(), "k1"))
+    server.delay = 0.1
+    v = _verifier(server)
+    tok = mint_token(k1, "k1", sub="u", token_type="user")
+    leader = asyncio.create_task(v.verify(tok))
+    await asyncio.sleep(0.02)
+    waiter = asyncio.create_task(v.verify(tok))
+    await asyncio.sleep(0.02)
+    leader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await leader
+    assert (await waiter).sub == "u"
+    assert server.fetch_count == 1
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {},
+        [],
+        "nope",
+        {"keys": "x"},
+        {"keys": [1, None]},
+        {"keys": [{"kty": "RSA", "kid": "k1"}]},  # missing n/e
+        {"keys": []},  # zero usable keys must not wipe the cache
+    ],
+)
+async def test_malformed_jwks_keeps_cached_keys(document: object) -> None:
+    k1 = generate_rsa_keypair()
+    server = FakeJwksServer((k1.public_key(), "k1"))
+    clock = _Clock()
+    v = _verifier(server, clock=clock, max_stale=3600)
+    tok = mint_token(k1, "k1", sub="u", token_type="user")
+    await v.verify(tok)
+    server.document = document  # type: ignore[assignment]
+    clock.t += 301  # TTL expired -> refresh returns garbage
+    assert (await v.verify(tok)).sub == "u"
+    clock.t += 31  # past the refetch interval: a second garbage fetch, cache still kept
+    assert (await v.verify(tok)).sub == "u"
+
+
+def test_hmac_non_ascii_signature_returns_false() -> None:
+    assert shmac.verify(b"b", 1000, "é" * 64, b"k", now=1000) is False
+    assert shmac.verify(b"b", 1000, "zz-not-hex", b"k", now=1000) is False
+
+
+def test_hmac_verify_headers() -> None:
+    sig = shmac.sign(b"body", 1000, b"k")
+    good = {shmac.SIGNATURE_HEADER: sig, shmac.TIMESTAMP_HEADER: "1000"}
+    assert shmac.verify_headers(b"body", good, b"k", now=1000) is True
+    assert shmac.verify_headers(b"body", {k.lower(): v for k, v in good.items()}, b"k", now=1000)
+    assert shmac.verify_headers(b"body", {}, b"k", now=1000) is False
+    for bad_ts in ("abc", "1e3", "-5", "99999999999999999999", "", " 1000", "１０００"):
+        h = {shmac.SIGNATURE_HEADER: sig, shmac.TIMESTAMP_HEADER: bad_ts}
+        assert shmac.verify_headers(b"body", h, b"k", now=1000) is False
+    h = {shmac.SIGNATURE_HEADER: "é", shmac.TIMESTAMP_HEADER: "1000"}
+    assert shmac.verify_headers(b"body", h, b"k", now=1000) is False

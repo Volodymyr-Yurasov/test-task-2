@@ -46,8 +46,7 @@ class JwksVerifier:
         self._keys: dict[str, RSAPublicKey] = {}
         self._loaded_at: float | None = None  # monotonic time of last successful fetch
         self._last_attempt: float | None = None  # monotonic time of last fetch attempt
-        self._generation = 0  # bumped on every successful fetch
-        self._lock = asyncio.Lock()
+        self._inflight: asyncio.Task[None] | None = None
 
     async def verify(self, token: str) -> Claims:
         try:
@@ -98,51 +97,60 @@ class JwksVerifier:
     def _fresh(self) -> bool:
         return self._loaded_at is not None and self._now() - self._loaded_at < self._cache_ttl
 
-    def _within_stale(self) -> bool:
-        return self._loaded_at is not None and self._now() - self._loaded_at < self._max_stale
-
     async def _key_for(self, kid: str) -> RSAPublicKey:
-        if self._fresh() and kid in self._keys:
-            return self._keys[kid]
-        generation = self._generation
-        async with self._lock:
-            if self._generation != generation:
-                # Someone else fetched while we waited: share their result.
-                pass
-            elif not self._fresh() or kid not in self._keys:
-                await self._refetch_locked()
+        if not (self._fresh() and kid in self._keys):
+            await self._refresh()
         # Stale-if-error: a KNOWN kid keeps verifying for up to max_stale after the last
         # successful fetch; an unknown kid is never validated by stale keys.
         if kid in self._keys and (self._fresh() or self._within_stale()):
             return self._keys[kid]
         raise InvalidToken(f"no usable key for kid {kid!r}")
 
-    async def _refetch_locked(self) -> None:
-        now = self._now()
-        if self._last_attempt is not None and now - self._last_attempt < self._min_refetch:
-            return
-        self._last_attempt = now
+    def _within_stale(self) -> bool:
+        return self._loaded_at is not None and self._now() - self._loaded_at < self._max_stale
+
+    async def _refresh(self) -> None:
+        """Join the in-flight fetch or start one (singleflight, rate-limited).
+
+        The fetch runs as its own task and callers await it through ``shield``: a cancelled
+        caller (client disconnect, timeout) neither cancels the fetch nor starves the others.
+        """
+        task = self._inflight
+        if task is None or task.done():
+            now = self._now()
+            if self._last_attempt is not None and now - self._last_attempt < self._min_refetch:
+                return
+            self._last_attempt = now
+            task = self._inflight = asyncio.create_task(self._fetch())
+        await asyncio.shield(task)
+
+    async def _fetch(self) -> None:
+        """Fetch and install keys; never raises. Any failure keeps the cached keys."""
         try:
             resp = await self._http.get(self._url)
             resp.raise_for_status()
-            document = resp.json()
-            keys = self._parse(document)
-        except (httpx.HTTPError, ValueError) as exc:
-            log.warning("jwks_fetch_failed", url=self._url, error=str(exc))
+            keys = self._parse(resp.json())
+        except Exception as exc:  # noqa: BLE001 - every failure mode means "fetch failed"
+            log.warning("jwks_fetch_failed", url=self._url, error=repr(exc))
             return
         self._keys = keys
         self._loaded_at = self._now()
-        self._generation += 1
 
     @staticmethod
     def _parse(document: Any) -> dict[str, RSAPublicKey]:
+        if not isinstance(document, dict) or not isinstance(document.get("keys"), list):
+            raise ValueError("JWKS document has no keys list")
         keys: dict[str, RSAPublicKey] = {}
         for jwk in document["keys"]:
+            if not isinstance(jwk, dict):
+                continue
             kid = jwk.get("kid")
             if jwk.get("kty") != "RSA" or not isinstance(kid, str):
                 continue
             try:
                 keys[kid] = cast(RSAPublicKey, RSAAlgorithm.from_jwk(json.dumps(jwk)))
-            except (jwt.PyJWTError, ValueError):
+            except Exception:  # noqa: BLE001 - skip any malformed key
                 log.warning("jwks_bad_key", kid=kid)
+        if not keys:
+            raise ValueError("JWKS document has no usable keys")
         return keys
