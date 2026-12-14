@@ -6,6 +6,7 @@ requires-python = "==3.12.*"
 members = [
     "catalog",
     "identity",
+    "orders",
     "payments",
     "shopflow",
     "shopflow-common",
@@ -876,6 +877,17 @@ sdist = { url = "https://files.pythonhosted.org/packages/bf/3e/b991de30bd719c992
 wheels = [
     { url = "https://files.pythonhosted.org/packages/88/d5/9d7778684137d7c578bf443f7328955f024057a4cb6456afdc14b2ce15a5/opentelemetry_util_http-0.67b1-py3-none-any.whl", hash = "sha256:8137ff3322117c34796d252e4bf9466a4488335d06515da85f185cfa2783b9f5", size = 8916 },
 ]
+
+[[package]]
+name = "orders"
+version = "0.1.0"
+source = { editable = "services/orders" }
+dependencies = [
+    { name = "shopflow-common" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "shopflow-common", editable = "libs/shopflow_common" }]
 
 [[package]]
 name = "packaging"
