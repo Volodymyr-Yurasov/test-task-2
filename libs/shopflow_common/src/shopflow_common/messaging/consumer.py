@@ -68,6 +68,7 @@ GAP_REASON = "gap"
 DEFAULT_RETRY_DELAYS: tuple[float, ...] = (1, 2, 4, 8)
 DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_INBOX_RETENTION = timedelta(days=7)
+DEFAULT_MAX_INFRA_REQUEUES = 20
 PRUNE_INTERVAL = 3600.0
 PRUNE_BATCH = 10_000
 MAX_REASON_LEN = 1000
@@ -93,6 +94,10 @@ _NEXT_PARKED = text(
     "AND aggregate_seq = :s AND status = 'parked' ORDER BY received_at LIMIT 1 FOR UPDATE"
 )
 _MARK_PROCESSED = text("UPDATE inbox SET status = 'processed' WHERE message_id = :m")
+_PARKED_GROUPS = text("SELECT DISTINCT producer, aggregate_id FROM inbox WHERE status = 'parked'")
+_STILL_PARKED = text(
+    "SELECT message_id FROM inbox WHERE message_id = :m AND status = 'parked' FOR UPDATE"
+)
 _GAP_GROUPS = text(
     "SELECT DISTINCT producer, aggregate_id FROM inbox WHERE status = 'parked' "
     "AND received_at < now() - CAST(:age AS interval)"
@@ -119,30 +124,45 @@ class HandlerError(Exception):
         self.cause = cause
 
 
-_INFRA_TYPES: tuple[type[BaseException], ...] = (
-    OperationalError,
-    InterfaceError,
-    DisconnectionError,
-    PoolTimeoutError,
-    OSError,  # includes ConnectionError and TimeoutError
-    aiormq.exceptions.AMQPError,
+# SQLSTATE classes that mean "the database is unreachable", not "this message is bad":
+# 08 connection exception, 57 operator intervention (admin shutdown, cannot connect now),
+# 53 insufficient resources (too many connections, out of memory/disk).
+_CONNECTION_SQLSTATE_CLASSES = frozenset({"08", "57", "53"})
+_BROKER_ERRORS: tuple[type[BaseException], ...] = (
+    aiormq.exceptions.AMQPConnectionError,
+    aiormq.exceptions.AMQPChannelError,
+    aiormq.exceptions.ChannelInvalidStateError,
 )
 
 
-def is_infrastructure_error(exc: BaseException, *, in_handler: bool = False) -> bool:
-    """True for database/broker/network failures, which never count as an attempt.
+def _is_connection_level_db_error(exc: DBAPIError) -> bool:
+    if exc.connection_invalidated:
+        return True
+    if not isinstance(exc, OperationalError | InterfaceError):
+        return False  # DataError, IntegrityError, ProgrammingError, InternalError, ...
+    orig = exc.orig
+    driver_error = getattr(orig, "__cause__", None)
+    # asyncpg's client-side DataError (e.g. an int out of int32 range) subclasses its
+    # InterfaceError, which SQLAlchemy maps to InterfaceError: it is about the data.
+    if isinstance(driver_error, ValueError) or isinstance(orig, ValueError):
+        return False
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(driver_error, "sqlstate", None)
+    if sqlstate:
+        return str(sqlstate)[:2] in _CONNECTION_SQLSTATE_CLASSES
+    return True  # no SQLSTATE: raised client-side by the connection (closed, reset, ...)
 
-    Outside the handler every DBAPIError is infrastructure (it comes from the consumer's
-    own SQL). Inside the handler only connection-level errors are; e.g. an IntegrityError
-    there is the handler's own failure.
+
+def is_infrastructure_error(exc: BaseException) -> bool:
+    """True ONLY for connection-level failures (database or broker unreachable), which
+    never count as an attempt. Everything else - DataError, IntegrityError,
+    ProgrammingError, a failed transaction, a bug - is deterministic for the message and
+    counts as an attempt (retry -> DLQ), so it can never halt the queue.
     """
     if isinstance(exc, HandlerError):
         return False
-    if isinstance(exc, DBAPIError) and exc.connection_invalidated:
-        return True
-    if isinstance(exc, _INFRA_TYPES):
-        return True
-    return isinstance(exc, DBAPIError) and not in_handler
+    if isinstance(exc, DBAPIError):
+        return _is_connection_level_db_error(exc)
+    return isinstance(exc, (DisconnectionError, PoolTimeoutError, OSError, *_BROKER_ERRORS))
 
 
 @dataclass(frozen=True)
@@ -230,6 +250,7 @@ class EventConsumer:
         gap_timeout: timedelta = timedelta(minutes=10),
         inbox_retention: timedelta = DEFAULT_INBOX_RETENTION,
         timeout: float = 5.0,
+        max_infra_requeues: int = DEFAULT_MAX_INFRA_REQUEUES,
     ) -> None:
         if max_attempts < 1 or max_attempts - 1 > len(retry_delays):
             raise ValueError("max_attempts - 1 must not exceed the number of retry levels")
@@ -245,6 +266,8 @@ class EventConsumer:
         self._queue = events_queue(service)
         self._publisher = RetryPublisher(amqp_url, timeout=timeout)
         self._failures = 0
+        self._max_infra_requeues = max_infra_requeues
+        self._infra_streak: tuple[str, int] = ("", 0)
         self._sweep_interval = max(0.1, min(60.0, gap_timeout.total_seconds() / 2))
 
     # ---- per-message processing -------------------------------------------------------
@@ -276,9 +299,35 @@ class EventConsumer:
         try:
             await handler(session, envelope)
         except Exception as exc:
-            if is_infrastructure_error(exc, in_handler=True):
+            if is_infrastructure_error(exc):
                 raise
             raise HandlerError(exc) from exc
+
+    async def _run_in_savepoint(
+        self, handler: Handler | None, session: AsyncSession, envelope: EventEnvelope[Any]
+    ) -> None:
+        """Run the handler inside a SAVEPOINT. A handler exception, or failing to release
+        the savepoint (e.g. the handler swallowed an IntegrityError and left the
+        transaction aborted), is the handler's failure."""
+        if handler is None:
+            await self._call_handler(None, session, envelope)
+            return
+        try:
+            async with session.begin_nested():
+                await self._call_handler(handler, session, envelope)
+        except HandlerError:
+            raise
+        except Exception as exc:
+            if is_infrastructure_error(exc):
+                raise
+            raise HandlerError(exc) from exc
+
+    def _infra_requeue_allowed(self, message_id: str) -> bool:
+        """Count consecutive infrastructure requeues of the same message (safety cap)."""
+        last_id, n = self._infra_streak
+        n = n + 1 if last_id == message_id else 1
+        self._infra_streak = (message_id, n)
+        return n <= self._max_infra_requeues
 
     async def handle(self, message: AbstractIncomingMessage) -> None:
         """Process one delivery and settle it (ack only after commit or confirmed republish)."""
@@ -309,31 +358,49 @@ class EventConsumer:
                 advanced = await self._apply(
                     envelope, self._handlers.get(key), message.body, headers
                 )
-            except HandlerError as exc:
-                span.record_exception(exc.cause)
-                span.set_status(Status(StatusCode.ERROR, str(exc)))
+            except Exception as exc:  # noqa: BLE001 - classified below
+                cause = exc.cause if isinstance(exc, HandlerError) else exc
+                span.record_exception(cause)
+                span.set_status(Status(StatusCode.ERROR, failure_reason(cause)))
+                if is_infrastructure_error(exc):
+                    if self._infra_requeue_allowed(message_id):
+                        # Database/broker unreachable: not the message's fault, no attempt.
+                        self._failures += 1
+                        delay = backoff_delay(self._failures)
+                        log.warning(
+                            "consumer_infrastructure_error",
+                            service=self._service,
+                            message_id=message_id,
+                            error=failure_reason(exc),
+                            backoff_s=delay,
+                        )
+                        await asyncio.sleep(delay)
+                        await message.nack(requeue=True)  # raises if the channel is gone
+                        return
+                    log.error(
+                        "consumer_infrastructure_requeue_cap",
+                        service=self._service,
+                        message_id=message_id,
+                        requeues=self._max_infra_requeues,
+                        error=failure_reason(exc),
+                    )
+                elif not isinstance(exc, HandlerError):
+                    log.error(
+                        "consumer_processing_error",
+                        service=self._service,
+                        message_id=message_id,
+                        error=failure_reason(exc),
+                    )
+                # Counted attempt: handler failure or a deterministic processing error.
                 await self._retry_or_dead_letter(
-                    message.body, headers, message.message_id, message.content_type, exc.cause
+                    message.body, headers, message.message_id, message.content_type, cause
                 )
                 await message.ack()
-                return
-            except Exception as exc:  # noqa: BLE001 - infrastructure: no attempt counted
-                self._failures += 1
-                delay = backoff_delay(self._failures)
-                span.record_exception(exc)
-                log.warning(
-                    "consumer_infrastructure_error",
-                    service=self._service,
-                    message_id=message_id,
-                    error=failure_reason(exc),
-                    known_infra=is_infrastructure_error(exc),
-                    backoff_s=delay,
-                )
-                await asyncio.sleep(delay)
-                await message.nack(requeue=True)  # raises if the channel is gone -> reconnect
+                self._infra_streak = ("", 0)
                 return
             await message.ack()
             self._failures = 0
+            self._infra_streak = ("", 0)
         if advanced:
             await self._drain_safely(envelope.producer, envelope.aggregate_id)
 
@@ -345,7 +412,7 @@ class EventConsumer:
         headers: Mapping[str, Any],
     ) -> bool:
         """One transaction for the message. True when parked successors may be drainable
-        (position advanced, or a redelivery that may follow a crash before draining)."""
+        (position advanced, parked, or a redelivery that may follow a crash)."""
         p, a, seq = envelope.producer, envelope.aggregate_id, envelope.aggregate_seq
         ids = {"p": p, "a": a}
         async with self._sf() as session, session.begin():
@@ -388,9 +455,9 @@ class EventConsumer:
                         seq=seq,
                         last_seq=last,
                     )
-                    return False
+                    return True  # cheap: a stranded predecessor may already be drainable
                 case Process():
-                    await self._call_handler(handler, session, envelope)
+                    await self._run_in_savepoint(handler, session, envelope)
                     await session.execute(_SET_POSITION, {**ids, "s": seq})
                     return True
         raise AssertionError("unreachable")  # pragma: no cover
@@ -410,54 +477,92 @@ class EventConsumer:
     async def drain(self, producer: str, aggregate_id: UUID) -> int:
         """Apply parked successors last+1, last+2, ... each in its OWN transaction.
 
-        If a parked event's handler fails, its inbox row is deleted and its stored body
-        and headers go through the retry path as attempt 1 (after the publisher confirm,
-        before the commit); draining then stops. Returns the number applied.
+        If a parked event's handler fails, that transaction is rolled back; then, in a new
+        transaction under the position lock, its stored body and headers go through the
+        retry path as attempt 1 (publisher confirm before commit) and its inbox row is
+        deleted. Draining then stops. Returns the number applied.
         """
         ids = {"p": producer, "a": aggregate_id}
         applied = 0
         while True:
-            async with self._sf() as session, session.begin():
-                last = (await session.execute(_LOCK_POSITION, ids)).scalar_one_or_none()
-                if last is None:
-                    return applied
-                row = (await session.execute(_NEXT_PARKED, {**ids, "s": last + 1})).first()
-                if row is None:
-                    return applied
-                stored_headers = dict(row.headers or {})
-                body = json.dumps(row.body).encode()
+            async with self._sf() as session:
                 try:
-                    envelope = registry.parse_envelope(row.body)
-                except (ValueError, TypeError) as exc:  # registry changed since parking
-                    await self._dead_letter(
-                        body,
-                        stored_headers,
-                        str(row.message_id),
-                        "application/json",
-                        failure_reason(exc),
-                    )
-                    await session.execute(_DELETE, {"ids": [row.message_id]})
-                    return applied
-                handler = self._handlers.get(registry.routing_key(envelope.type, envelope.version))
-                try:
-                    with self._span(
-                        f"{self._queue} process parked", stored_headers, str(row.message_id)
-                    ):
-                        async with session.begin_nested():
-                            await self._call_handler(handler, session, envelope)
+                    async with session.begin():
+                        last = (await session.execute(_LOCK_POSITION, ids)).scalar_one_or_none()
+                        if last is None:
+                            return applied
+                        row = (await session.execute(_NEXT_PARKED, {**ids, "s": last + 1})).first()
+                        if row is None:
+                            return applied
+                        stored_headers = dict(row.headers or {})
+                        body = json.dumps(row.body).encode()
+                        try:
+                            envelope = registry.parse_envelope(row.body)
+                        except (ValueError, TypeError) as exc:  # registry changed meanwhile
+                            await self._dead_letter(
+                                body,
+                                stored_headers,
+                                str(row.message_id),
+                                "application/json",
+                                failure_reason(exc),
+                            )
+                            await session.execute(_DELETE, {"ids": [row.message_id]})
+                            return applied
+                        key = registry.routing_key(envelope.type, envelope.version)
+                        with self._span(
+                            f"{self._queue} process parked", stored_headers, str(row.message_id)
+                        ):
+                            await self._run_in_savepoint(self._handlers.get(key), session, envelope)
+                        await session.execute(_MARK_PROCESSED, {"m": row.message_id})
+                        await session.execute(_SET_POSITION, {**ids, "s": last + 1})
+                        log.info(
+                            "consumer_parked_applied", message_id=str(row.message_id), seq=last + 1
+                        )
                 except HandlerError as exc:
-                    first_attempt = {
-                        k: v for k, v in stored_headers.items() if k != RETRY_COUNT_HEADER
-                    }
-                    await self._retry_or_dead_letter(
-                        body, first_attempt, str(row.message_id), "application/json", exc.cause
+                    assert row is not None  # HandlerError only comes from a selected row
+                    await self._retry_parked(
+                        session, ids, row.message_id, body, stored_headers, exc
                     )
-                    await session.execute(_DELETE, {"ids": [row.message_id]})
                     return applied
-                await session.execute(_MARK_PROCESSED, {"m": row.message_id})
-                await session.execute(_SET_POSITION, {**ids, "s": last + 1})
-                log.info("consumer_parked_applied", message_id=str(row.message_id), seq=last + 1)
             applied += 1
+
+    async def _retry_parked(
+        self,
+        session: AsyncSession,
+        ids: dict[str, Any],
+        message_id: UUID,
+        body: bytes,
+        stored_headers: dict[str, Any],
+        exc: HandlerError,
+    ) -> None:
+        async with session.begin():
+            await session.execute(_LOCK_POSITION, ids)
+            if (await session.execute(_STILL_PARKED, {"m": message_id})).first() is None:
+                return  # someone else (another replica's sweep) already dealt with it
+            first_attempt = {k: v for k, v in stored_headers.items() if k != RETRY_COUNT_HEADER}
+            await self._retry_or_dead_letter(
+                body, first_attempt, str(message_id), "application/json", exc.cause
+            )
+            await session.execute(_DELETE, {"ids": [message_id]})
+
+    async def drain_all(self) -> int:
+        """Drain every aggregate that has parked rows, whatever their age (startup and
+        every sweep pass). Each aggregate is guarded separately. Returns the count."""
+        async with self._sf() as session:
+            groups = (await session.execute(_PARKED_GROUPS)).all()
+        applied = 0
+        for producer, aggregate_id in groups:
+            try:
+                applied += await self.drain(producer, aggregate_id)
+            except Exception:  # noqa: BLE001 - one bad aggregate must not stop the others
+                log.warning(
+                    "consumer_drain_failed",
+                    service=self._service,
+                    producer=producer,
+                    aggregate_id=str(aggregate_id),
+                    exc_info=True,
+                )
+        return applied
 
     async def _retry_or_dead_letter(
         self,
@@ -522,43 +627,55 @@ class EventConsumer:
     # ---- maintenance: gap sweeper and inbox retention ---------------------------------
 
     async def sweep_gaps(self) -> int:
-        """Move parked events older than gap_timeout to the DLQ (reason "gap").
+        """Drain every parked aggregate, then move parked events older than gap_timeout to
+        the DLQ (reason "gap").
 
-        Each affected aggregate is first drained (recovers rows stranded by a crash between
-        a commit and its drain). Then, per aggregate, the consumer_position row lock
-        serializes the move with the consumer (and with other replicas); rows are deleted
-        only after their DLQ publish is confirmed. Returns the number of events moved.
+        Per aggregate, the consumer_position row lock serializes the move with the
+        consumer (and with other replicas); rows are deleted only after their DLQ publish
+        is confirmed. Each aggregate is guarded separately. Returns the number moved.
         """
+        await self.drain_all()
         params = {"age": self._gap_timeout}
         async with self._sf() as session:
             groups = (await session.execute(_GAP_GROUPS, params)).all()
         moved = 0
         for producer, aggregate_id in groups:
-            await self.drain(producer, aggregate_id)
-            ids = {"p": producer, "a": aggregate_id}
-            async with self._sf() as session, session.begin():
-                await session.execute(_LOCK_POSITION, ids)
-                rows = (await session.execute(_GAP_ROWS, {**ids, **params})).all()
-                for row in rows:
-                    await self._dead_letter(
-                        json.dumps(row.body).encode(),
-                        row.headers,
-                        str(row.message_id),
-                        "application/json",
-                        GAP_REASON,
-                    )
-                if rows:
-                    await session.execute(_DELETE, {"ids": [r.message_id for r in rows]})
-            if rows:
-                log.error(
-                    "consumer_gap_dead_lettered",
+            try:
+                moved += await self._dead_letter_gap(producer, aggregate_id)
+            except Exception:  # noqa: BLE001 - one bad aggregate must not stop the others
+                log.warning(
+                    "consumer_gap_sweep_failed",
                     service=self._service,
                     producer=producer,
                     aggregate_id=str(aggregate_id),
-                    count=len(rows),
+                    exc_info=True,
                 )
-            moved += len(rows)
         return moved
+
+    async def _dead_letter_gap(self, producer: str, aggregate_id: UUID) -> int:
+        ids = {"p": producer, "a": aggregate_id}
+        async with self._sf() as session, session.begin():
+            await session.execute(_LOCK_POSITION, ids)
+            rows = (await session.execute(_GAP_ROWS, {**ids, "age": self._gap_timeout})).all()
+            for row in rows:
+                await self._dead_letter(
+                    json.dumps(row.body).encode(),
+                    row.headers,
+                    str(row.message_id),
+                    "application/json",
+                    GAP_REASON,
+                )
+            if rows:
+                await session.execute(_DELETE, {"ids": [r.message_id for r in rows]})
+        if rows:
+            log.error(
+                "consumer_gap_dead_lettered",
+                service=self._service,
+                producer=producer,
+                aggregate_id=str(aggregate_id),
+                count=len(rows),
+            )
+        return len(rows)
 
     async def prune_inbox(self, older_than: timedelta = DEFAULT_INBOX_RETENTION) -> int:
         """Delete processed inbox rows older than `older_than` (in batches).
@@ -606,6 +723,10 @@ class EventConsumer:
                 await self._publisher.refresh_dlq_gauge(self._service)
             except Exception:  # noqa: BLE001
                 log.warning("dlq_gauge_refresh_failed", service=self._service, exc_info=True)
+            try:  # recover parked successors stranded by a crash between ack and drain
+                await self.drain_all()
+            except Exception:  # noqa: BLE001
+                log.warning("consumer_startup_drain_failed", service=self._service, exc_info=True)
             async with queue.iterator() as messages:
                 async for message in messages:
                     await self.handle(message)

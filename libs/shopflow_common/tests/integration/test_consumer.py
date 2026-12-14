@@ -13,6 +13,7 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind
+from pg_proxy import TcpProxy
 from rabbit_support import (
     EXCHANGE,
     Rabbit,
@@ -24,7 +25,9 @@ from shopflow_common.events.envelope import EventEnvelope
 from shopflow_common.messaging import dlq
 from shopflow_common.messaging.consumer import EventConsumer, Handler
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 pytestmark = pytest.mark.integration
 
@@ -116,8 +119,15 @@ Runner = Callable[..., Awaitable[EventConsumer]]
 async def start(session_maker: SM, rabbit: Rabbit) -> AsyncIterator[Runner]:
     tasks: list[asyncio.Task[None]] = []
 
-    async def _start(service: str, handlers: dict[str, Handler], **kw: Any) -> EventConsumer:
-        consumer = EventConsumer(service, session_maker, handlers, amqp_url=rabbit.url, **kw)
+    async def _start(
+        service: str,
+        handlers: dict[str, Handler],
+        session_factory: SM | None = None,
+        **kw: Any,
+    ) -> EventConsumer:
+        consumer = EventConsumer(
+            service, session_factory or session_maker, handlers, amqp_url=rabbit.url, **kw
+        )
         tasks.append(asyncio.create_task(consumer.run()))
         return consumer
 
@@ -491,25 +501,144 @@ async def _broker_up(url: str) -> bool:
     return True
 
 
+@pytest_asyncio.fixture
+async def proxied(pg_url: str, session_maker: SM) -> AsyncIterator[tuple[TcpProxy, SM]]:
+    """A session maker whose connections go through a cuttable TCP proxy."""
+    url = make_url(pg_url)
+    proxy = TcpProxy(url.host or "127.0.0.1", url.port or 5432)
+    await proxy.start()
+    engine = create_async_engine(url.set(host="127.0.0.1", port=proxy.port))
+    yield proxy, async_sessionmaker(engine, expire_on_commit=False)
+    await proxy.close()
+    await engine.dispose()
+
+
 async def test_database_outage_longer_than_retry_window_does_not_dlq(
-    session_maker: SM, rabbit: Rabbit, service: str, start: Runner
+    rabbit: Rabbit, service: str, start: Runner, proxied: tuple[TcpProxy, SM]
+) -> None:
+    proxy, sm = proxied
+    seen, handler = recorder()
+    await start(service, {KEY: handler}, session_factory=sm)
+    agg = uuid.uuid4()
+    await publish(rabbit.url, envelope(agg, 1))
+    await eventually(lambda: _len_is(seen, 1))  # pool is warm: live connections get cut
+    await proxy.cut()  # real connection-level outage: connections reset, connects refused
+    try:
+        await publish(rabbit.url, envelope(agg, 2))
+        # The test retry window is 50+100+200+400 ms; the outage lasts far longer.
+        await asyncio.sleep(2.5)
+        assert seen == [1]
+        assert await queue_size(rabbit.url, f"{service}.dlq") == 0
+    finally:
+        await proxy.restore()
+    await eventually(lambda: _len_is(seen, 2))
+    assert seen == [1, 2]
+    assert await queue_size(rabbit.url, f"{service}.dlq") == 0
+
+
+async def test_infrastructure_requeue_cap_counts_an_attempt(
+    rabbit: Rabbit, service: str, start: Runner, proxied: tuple[TcpProxy, SM]
+) -> None:
+    proxy, sm = proxied
+    seen, handler = recorder()
+    await start(service, {KEY: handler}, session_factory=sm, max_attempts=1, max_infra_requeues=2)
+    await publish(rabbit.url, envelope(uuid.uuid4(), 1))
+    await eventually(lambda: _len_is(seen, 1))
+    await proxy.cut()
+    try:
+        body = envelope(uuid.uuid4(), 1)
+        await publish(rabbit.url, body)
+        await eventually(lambda: _queue_has(rabbit.url, f"{service}.dlq", 1))
+    finally:
+        await proxy.restore()
+    m = _dlq_message(await dlq.list_messages(rabbit.url, service), body["message_id"])
+    assert m.headers["x-death-reason"]  # the connection error is kept as the reason
+    assert seen == [1]
+
+
+async def test_consumer_side_db_error_counts_attempt_and_dlqs(
+    rabbit: Rabbit, service: str, start: Runner
 ) -> None:
     seen, handler = recorder()
     await start(service, {KEY: handler})
-    async with session_maker() as s, s.begin():
-        await s.execute(text("ALTER TABLE inbox RENAME TO inbox_offline"))
-    try:
-        await publish(rabbit.url, envelope(uuid.uuid4(), 1))
-        # The test retry window is 50+100+200+400 ms; the outage lasts far longer.
-        await asyncio.sleep(2.5)
-        assert seen == []
-        assert await queue_size(rabbit.url, f"{service}.dlq") == 0
-    finally:
-        async with session_maker() as s, s.begin():
-            await s.execute(text("ALTER TABLE inbox_offline RENAME TO inbox"))
-    await eventually(lambda: _len_is(seen, 1))
+    bad = envelope(uuid.uuid4(), 2**31)  # does not fit inbox.aggregate_seq (int4)
+    await publish(rabbit.url, bad)
+    await publish(rabbit.url, envelope(uuid.uuid4(), 1))
+    await eventually(lambda: _len_is(seen, 1))  # the queue is not halted behind `bad`
+    await eventually(lambda: _queue_has(rabbit.url, f"{service}.dlq", 1))
+    m = _dlq_message(await dlq.list_messages(rabbit.url, service), bad["message_id"])
+    assert m.headers["x-retry-count"] == 4  # 5 counted attempts
+    assert "int32" in str(m.headers["x-death-reason"])
     assert seen == [1]
-    assert await queue_size(rabbit.url, f"{service}.dlq") == 0
+
+
+async def test_handler_catching_integrity_error_does_not_halt_queue(
+    session_maker: SM, rabbit: Rabbit, service: str, start: Runner
+) -> None:
+    async with session_maker() as s, s.begin():
+        await s.execute(text("CREATE TABLE IF NOT EXISTS uniq (id int PRIMARY KEY)"))
+        await s.execute(text("INSERT INTO uniq VALUES (1) ON CONFLICT DO NOTHING"))
+    poisoned = uuid.uuid4()
+    seen: list[uuid.UUID] = []
+
+    async def handler(session: AsyncSession, env: EventEnvelope[Any]) -> None:
+        if env.aggregate_id == poisoned:
+            try:  # "idempotency" without a savepoint: aborts the transaction
+                await session.execute(text("INSERT INTO uniq VALUES (1)"))
+            except IntegrityError:
+                pass
+            return
+        seen.append(env.aggregate_id)
+
+    await start(service, {KEY: handler})
+    good = uuid.uuid4()
+    bad = envelope(poisoned, 1)
+    await publish(rabbit.url, bad)
+    await publish(rabbit.url, envelope(good, 1))
+    await eventually(lambda: _len_is(seen, 1))
+    assert seen == [good]
+    await eventually(lambda: _queue_has(rabbit.url, f"{service}.dlq", 1))
+    m = _dlq_message(await dlq.list_messages(rabbit.url, service), bad["message_id"])
+    assert m.headers["x-retry-count"] == 4
+    assert (
+        await scalar(session_maker, "SELECT count(*) FROM inbox WHERE aggregate_id=:a", a=poisoned)
+        == 0
+    )
+
+
+async def test_stranded_parked_successor_is_drained_at_startup(
+    session_maker: SM, rabbit: Rabbit, service: str, start: Runner
+) -> None:
+    agg = uuid.uuid4()
+    body = envelope(agg, 2)
+    async with session_maker() as s, s.begin():  # crash after commit+ack, before drain
+        await s.execute(
+            text(
+                "INSERT INTO consumer_position (producer, aggregate_id, last_seq) "
+                "VALUES ('orders', :a, 1)"
+            ),
+            {"a": agg},
+        )
+        await s.execute(
+            text(
+                "INSERT INTO inbox (message_id, producer, aggregate_id, aggregate_seq, status, "
+                "body, headers) VALUES (:m, 'orders', :a, 2, 'parked', CAST(:b AS jsonb), "
+                "'{}'::jsonb)"
+            ),
+            {"m": uuid.UUID(body["message_id"]), "a": agg, "b": json.dumps(body)},
+        )
+    seen, handler = recorder()
+    await start(service, {KEY: handler})  # default gap_timeout: 10 min
+    await eventually(lambda: _len_is(seen, 1), within=5)
+    assert seen == [2]
+    assert (
+        await scalar(
+            session_maker,
+            "SELECT last_seq FROM consumer_position WHERE producer='orders' AND aggregate_id=:a",
+            a=agg,
+        )
+        == 2
+    )
 
 
 ORDER_CREATED = {

@@ -1,7 +1,8 @@
 from datetime import UTC, datetime
 
 import pytest
-from aiormq.exceptions import AMQPConnectionError
+from aiormq.exceptions import AMQPConnectionError, ChannelClosed
+from asyncpg.exceptions._base import DataError as AsyncpgClientDataError
 from shopflow_common.messaging.consumer import (
     DEFAULT_RETRY_DELAYS,
     DeadLetter,
@@ -12,7 +13,15 @@ from shopflow_common.messaging.consumer import (
 )
 from shopflow_common.messaging.dlq import replay_headers
 from shopflow_common.messaging.inbox import Duplicate, Park, Process, decide_order
-from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
+from sqlalchemy.exc import (
+    DataError,
+    DBAPIError,
+    IntegrityError,
+    InterfaceError,
+    InternalError,
+    OperationalError,
+    ProgrammingError,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -61,26 +70,43 @@ def test_default_retry_levels_match_spec() -> None:
         EventConsumer("orders", None, {}, amqp_url="amqp://x", max_attempts=6)  # type: ignore[arg-type]
 
 
+def _wrapped(
+    cls: type[DBAPIError], cause: BaseException, sqlstate: str | None = None
+) -> DBAPIError:
+    """A SQLAlchemy error shaped like the asyncpg dialect's: orig carries sqlstate and is
+    chained (`raise translated from driver_error`) to the driver exception."""
+    orig = Exception(str(cause))
+    orig.__cause__ = cause
+    orig.sqlstate = sqlstate  # type: ignore[attr-defined]
+    return cls("stmt", {}, orig)
+
+
 @pytest.mark.parametrize(
     ("exc", "infra"),
     [
-        (OperationalError("select", {}, Exception("conn")), True),
+        # connection-level: never counted
+        (_wrapped(OperationalError, Exception("conn"), "08006"), True),
+        (_wrapped(OperationalError, Exception("admin shutdown"), "57P01"), True),
+        (_wrapped(OperationalError, Exception("too many connections"), "53300"), True),
+        (_wrapped(InterfaceError, Exception("connection is closed")), True),
         (DBAPIError("select", {}, Exception("x"), connection_invalidated=True), True),
         (ConnectionRefusedError(), True),
-        (AMQPConnectionError("down"), True),
         (TimeoutError(), True),
+        (AMQPConnectionError("down"), True),
+        (ChannelClosed(), True),
+        # deterministic consumer-side errors: counted -> retry -> DLQ
+        (_wrapped(InterfaceError, AsyncpgClientDataError("out of int32 range")), False),
+        (_wrapped(OperationalError, Exception("deadlock"), "40P01"), False),
+        (_wrapped(DataError, Exception("nul byte"), "22P05"), False),
+        (_wrapped(IntegrityError, Exception("dup"), "23505"), False),
+        (_wrapped(ProgrammingError, Exception("no table"), "42P01"), False),
+        (_wrapped(InternalError, Exception("txn aborted"), "25P02"), False),
         (RuntimeError("bug"), False),
         (ValueError("bad"), False),
     ],
 )
-def test_infrastructure_error_classification(exc: BaseException, infra: bool) -> None:
+def test_infrastructure_error_is_connection_level_only(exc: BaseException, infra: bool) -> None:
     assert is_infrastructure_error(exc) is infra
-
-
-def test_handler_side_integrity_error_is_a_handler_failure() -> None:
-    err = IntegrityError("insert", {}, Exception("dup"))
-    assert is_infrastructure_error(err)  # outside the handler: our own SQL
-    assert not is_infrastructure_error(err, in_handler=True)  # handler logic error
 
 
 def test_replay_headers_strip_retry_and_death_info() -> None:
