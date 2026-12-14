@@ -284,6 +284,87 @@ services:
       - payments_hmac.key
       - client_payments_secret
 
+  orders-migrate:
+    build:
+      context: .
+      dockerfile: services/orders/Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    secrets:
+      - db_orders_password
+
+  orders-api:
+    build:
+      context: .
+      dockerfile: services/orders/Dockerfile
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+      JWKS_URL: http://identity-api:8000/.well-known/jwks.json
+      TOKEN_URL: http://identity-api:8000/oauth/token
+      CATALOG_URL: http://catalog-api:8000
+      PAYMENTS_URL: http://payments-api:8000
+    depends_on:
+      orders-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      identity-api:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    secrets:
+      - db_orders_password
+      - rabbit_orders_password
+      - payments_hmac.key        # verifies payment callbacks (api only)
+      - client_orders_secret     # catalog:read for price lookups
+    ports:
+      - "127.0.0.1:8003:8000"   # local debugging only; other services use the compose network
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  orders-worker:
+    build:
+      context: .
+      dockerfile: services/orders/Dockerfile
+    # Saga runner + outbox relay + reservation.expired consumer + idempotency prune.
+    command: ["python", "-m", "orders.worker"]
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+      TOKEN_URL: http://identity-api:8000/oauth/token
+      CATALOG_URL: http://catalog-api:8000
+      PAYMENTS_URL: http://payments-api:8000
+    depends_on:
+      orders-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    stop_grace_period: 15s
+    secrets:
+      - db_orders_password
+      - rabbit_orders_password
+      - client_orders_secret
+
 volumes:
   pgdata:
   rabbitmq-data:
@@ -307,6 +388,8 @@ secrets:
     file: ./infra/secrets/rabbit_catalog_password
   rabbit_payments_password:
     file: ./infra/secrets/rabbit_payments_password
+  rabbit_orders_password:
+    file: ./infra/secrets/rabbit_orders_password
   payments_hmac.key:
     file: ./infra/secrets/payments_hmac.key
   rabbitmq_definitions.json:
