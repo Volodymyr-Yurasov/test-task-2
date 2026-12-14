@@ -1,0 +1,8 @@
+.superpowers/
+__pycache__/
+.venv/
+infra/secrets/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
