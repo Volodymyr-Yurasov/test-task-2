@@ -365,6 +365,44 @@ services:
       - rabbit_orders_password
       - client_orders_secret
 
+  notifications-migrate:
+    build:
+      context: .
+      dockerfile: services/notifications/Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    secrets:
+      - db_notifications_password
+
+  notifications-worker:
+    build:
+      context: .
+      dockerfile: services/notifications/Dockerfile
+    # Consumer-only: order.# / payment.# events -> notification rows + notification_sent logs.
+    # No public API and no service-client credentials (it calls no other service).
+    command: ["python", "-m", "notifications.worker"]
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+    depends_on:
+      notifications-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    stop_grace_period: 15s
+    secrets:
+      - db_notifications_password
+      - rabbit_notifications_password
+
 volumes:
   pgdata:
   rabbitmq-data:
@@ -388,6 +426,8 @@ secrets:
     file: ./infra/secrets/rabbit_catalog_password
   rabbit_payments_password:
     file: ./infra/secrets/rabbit_payments_password
+  rabbit_notifications_password:
+    file: ./infra/secrets/rabbit_notifications_password
   rabbit_orders_password:
     file: ./infra/secrets/rabbit_orders_password
   payments_hmac.key:
