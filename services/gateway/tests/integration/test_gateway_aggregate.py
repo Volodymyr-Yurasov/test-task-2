@@ -1,3 +1,4 @@
+import asyncio
 import json
 import uuid
 
@@ -202,3 +203,44 @@ async def test_products_proxy_is_not_cached(client, keys, mock, redis):
     await client.get(f"/products?ids={P1}", headers=auth)
     assert route.call_count == 2
     assert [k async for k in redis.scan_iter("cache:*")] == []
+
+
+async def test_aggregate_hanging_payments_counts_as_breaker_failure(client, keys, mock, settings):
+    # A dead host that never answers (seen in compose with a stopped container): the 2 s
+    # deadline must be recorded by the breaker as a failure, not swallowed as a cancellation.
+    settings.aggregate_timeout_seconds = 0.2
+    user, oid = str(uuid.uuid4()), uuid.uuid4()
+    setup_order(mock, user, oid)
+    setup_catalog(mock)
+
+    hits = 0
+
+    async def hang(request):
+        nonlocal hits
+        hits += 1
+        await asyncio.sleep(5)
+        return httpx.Response(200, json=PAYMENT)
+
+    mock.get(UPSTREAMS["payments"] + "/payments").mock(side_effect=hang)
+    auth = keys.auth(user)
+    for _ in range(6):
+        body = (await client.get(f"/me/orders/{oid}", headers=auth)).json()
+        assert body["partial"] is True and body["unavailable"] == ["payments"]
+    assert hits == 5  # the 6th request failed fast on the open circuit
+    details = (await client.get("/health/details")).json()
+    assert details["upstreams"]["payments"]["state"] == "open"
+
+
+async def test_aggregate_hanging_orders_503_and_counts(client, keys, mock, settings):
+    settings.aggregate_timeout_seconds = 0.2
+    oid = uuid.uuid4()
+
+    async def hang(request):
+        await asyncio.sleep(5)
+        return httpx.Response(200)
+
+    mock.get(UPSTREAMS["orders"] + f"/orders/{oid}").mock(side_effect=hang)
+    r = await client.get(f"/me/orders/{oid}", headers=keys.auth())
+    assert r.status_code == 503
+    details = (await client.get("/health/details")).json()
+    assert details["upstreams"]["orders"]["failures"] == 1

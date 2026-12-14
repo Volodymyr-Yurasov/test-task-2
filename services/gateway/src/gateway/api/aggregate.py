@@ -9,7 +9,7 @@ Without the order there is nothing to aggregate: orders failing is a 503.
 
 import asyncio
 import json
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
@@ -30,6 +30,8 @@ log = structlog.get_logger("gateway.aggregate")
 
 router = APIRouter()
 
+OUTER_SLACK_S = 1.0  # Redis ops are themselves capped by redis_timeout_seconds (0.5 s)
+
 
 class Unavailable(Exception):
     """An upstream answered, but not with something usable (5xx, unexpected status)."""
@@ -44,10 +46,25 @@ async def _bounded[T](coro: Awaitable[T], seconds: float) -> T:
         return await coro
 
 
+async def _guarded(
+    up: Upstream, request: Callable[[], Awaitable[httpx.Response]], seconds: float
+) -> httpx.Response:
+    """One upstream call under its breaker with a hard deadline INSIDE the breaker.
+
+    httpx timeouts are per phase (connect, read, ...), not total, so a deadline is still
+    needed; placing it inside ``breaker.call`` makes an expired deadline a TimeoutError the
+    breaker counts as a failure. An outer deadline would surface as a cancellation, which
+    the breaker treats as "no verdict" - a hanging upstream would never open the circuit.
+    """
+    return await up.breaker.call(lambda: _bounded(request(), seconds))
+
+
 async def fetch_payment(up: Upstream, order_id: UUID, per_call_s: float) -> dict[str, Any] | None:
     client = up.svc()
-    resp = await up.breaker.call(
-        lambda: client.get("/payments", params={"order_id": str(order_id)}, timeout=per_call_s)
+    resp = await _guarded(
+        up,
+        lambda: client.get("/payments", params={"order_id": str(order_id)}, timeout=per_call_s),
+        per_call_s,
     )
     if resp.status_code == 404:
         return None  # no payment yet (e.g. the saga failed before authorization)
@@ -76,8 +93,10 @@ async def fetch_products(
     missing = [pid for pid in ids if pid not in found]
     if missing:
         client = up.svc()
-        resp = await up.breaker.call(
-            lambda: client.get("/products", params={"ids": ",".join(missing)}, timeout=per_call_s)
+        resp = await _guarded(
+            up,
+            lambda: client.get("/products", params={"ids": ",".join(missing)}, timeout=per_call_s),
+            per_call_s,
         )
         if resp.status_code != 200:
             raise Unavailable(f"catalog answered {resp.status_code}")
@@ -105,10 +124,9 @@ async def my_order(order_id: UUID, request: Request, claims: User) -> Response:
 
     auth = {"authorization": request.headers["authorization"]}
     try:
-        resp = await _bounded(
-            orders.breaker.call(
-                lambda: orders.client.get(f"/orders/{order_id}", headers=auth, timeout=timeout)
-            ),
+        resp = await _guarded(
+            orders,
+            lambda: orders.client.get(f"/orders/{order_id}", headers=auth, timeout=timeout),
             timeout,
         )
     except CircuitOpen as exc:
@@ -126,9 +144,12 @@ async def my_order(order_id: UUID, request: Request, claims: User) -> Response:
     if order.get("user_id") != claims.sub:  # defence in depth; orders already checks
         raise HTTPException(404, "order_not_found")
 
+    # Each upstream call carries its own deadline (inside its breaker); the outer bound only
+    # caps the cache round-trips around it, so it gets a little slack.
+    outer = timeout + OUTER_SLACK_S
     product_ids = list(dict.fromkeys(str(line["product_id"]) for line in order.get("lines", [])))
     payment_result, products_result = await asyncio.gather(
-        _bounded(fetch_payment(st.upstreams["payments"], order_id, timeout), timeout),
+        _bounded(fetch_payment(st.upstreams["payments"], order_id, timeout), outer),
         _bounded(
             fetch_products(
                 st.upstreams["catalog"],
@@ -137,7 +158,7 @@ async def my_order(order_id: UUID, request: Request, claims: User) -> Response:
                 timeout,
                 settings.product_cache_ttl_seconds,
             ),
-            timeout,
+            outer,
         ),
         return_exceptions=True,
     )
