@@ -71,10 +71,65 @@ def token() -> str:
 
 
 # Consumer topology, pre-declared at broker start. Services only declare passively.
-QUEUE_BINDINGS: dict[str, list[str]] = {
-    "orders.events": ["reservation.expired.v1"],
-    "notifications.events": ["order.confirmed.v1", "order.cancelled.v1", "payment.refunded.v1"],
+# One entry per CONSUMING service: the routing keys bound to its `<svc>.events` queue.
+# Extend this mapping when a service starts consuming; every consumer also gets its
+# retry queues and DLQ below.
+CONSUMER_BINDINGS: dict[str, list[str]] = {
+    "orders": ["reservation.expired.v1"],
+    "notifications": ["order.confirmed.v1", "order.cancelled.v1", "payment.refunded.v1"],
 }
+# Retry backoff 1, 2, 4, 8, 16 s: `<svc>.retry.<n>` holds a message for RETRY_TTLS_MS[n-1]
+# and then dead-letters it via shopflow.retry back to `<svc>.events` only.
+RETRY_TTLS_MS = [1000 * 2 ** (n - 1) for n in range(1, 6)]
+
+
+def _queue(name: str, arguments: dict[str, object]) -> dict[str, object]:
+    return {
+        "name": name,
+        "vhost": "/",
+        "durable": True,
+        "auto_delete": False,
+        "arguments": arguments,
+    }
+
+
+def _binding(source: str, destination: str, key: str) -> dict[str, object]:
+    return {
+        "source": source,
+        "vhost": "/",
+        "destination": destination,
+        "destination_type": "queue",
+        "routing_key": key,
+        "arguments": {},
+    }
+
+
+def consumer_topology() -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Queues and bindings for every consuming service."""
+    queues: list[dict[str, object]] = []
+    bindings: list[dict[str, object]] = []
+    for svc, keys in CONSUMER_BINDINGS.items():
+        events = f"{svc}.events"
+        queues.append(_queue(events, {"x-single-active-consumer": True}))
+        bindings += [_binding("shopflow.events", events, key) for key in keys]
+        for n, ttl in enumerate(RETRY_TTLS_MS, start=1):
+            retry = f"{svc}.retry.{n}"
+            queues.append(
+                _queue(
+                    retry,
+                    {
+                        "x-message-ttl": ttl,
+                        "x-dead-letter-exchange": "shopflow.retry",
+                        "x-dead-letter-routing-key": events,
+                    },
+                )
+            )
+            bindings.append(_binding("shopflow.retry", retry, retry))
+        queues.append(_queue(f"{svc}.dlq", {}))
+        bindings.append(_binding("shopflow.retry", f"{svc}.dlq", f"{svc}.dlq"))
+        # An expired retry returns ONLY to this service's queue, never to other subscribers.
+        bindings.append(_binding("shopflow.retry", events, events))
+    return queues, bindings
 
 
 def definitions() -> dict:
@@ -113,6 +168,16 @@ def definitions() -> dict:
                 "read": ".*",
             }
         )
+        topic_perms.append(
+            {
+                "user": svc,
+                "vhost": "/",
+                "exchange": "shopflow.retry",
+                # retries/DLQ/replays only into the service's own queues
+                "write": rf"^{svc}\..*$",
+                "read": ".*",
+            }
+        )
     users.append(
         {
             "name": "admin",
@@ -122,6 +187,7 @@ def definitions() -> dict:
         }
     )
     perms.append({"user": "admin", "vhost": "/", "configure": ".*", "write": ".*", "read": ".*"})
+    queues, bindings = consumer_topology()
     return {
         "rabbit_version": "3.13.0",
         "users": users,
@@ -131,28 +197,8 @@ def definitions() -> dict:
         "parameters": [],
         "global_parameters": [],
         "policies": [],
-        "queues": [
-            {
-                "name": q,
-                "vhost": "/",
-                "durable": True,
-                "auto_delete": False,
-                "arguments": {"x-single-active-consumer": True},
-            }
-            for q in QUEUE_BINDINGS
-        ],
-        "bindings": [
-            {
-                "source": "shopflow.events",
-                "vhost": "/",
-                "destination": q,
-                "destination_type": "queue",
-                "routing_key": key,
-                "arguments": {},
-            }
-            for q, keys in QUEUE_BINDINGS.items()
-            for key in keys
-        ],
+        "queues": queues,
+        "bindings": bindings,
         "exchanges": [
             {
                 "name": "shopflow.events",
@@ -164,10 +210,12 @@ def definitions() -> dict:
                 "arguments": {},
             },
             {
-                # Delay/retry exchange: TTL-based retry queues dead-letter back to shopflow.events
+                # Retry/DLQ exchange (topic, so per-service topic permissions apply): routes
+                # to <svc>.retry.<n> and <svc>.dlq; expired retries come back through it to
+                # <svc>.events only.
                 "name": "shopflow.retry",
                 "vhost": "/",
-                "type": "direct",
+                "type": "topic",
                 "durable": True,
                 "auto_delete": False,
                 "internal": False,
