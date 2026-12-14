@@ -6,6 +6,11 @@ from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, ge
 SAGA_TOTAL = Counter("saga_total", "Completed sagas by result", ["result"])
 SAGA_STEP_SECONDS = Histogram("saga_step_duration_seconds", "Saga step duration", ["step"])
 OUTBOX_BACKLOG = Gauge("outbox_backlog", "Unpublished outbox rows", ["service"])
+OUTBOX_UNROUTABLE = Counter(
+    "outbox_unroutable_total",
+    "Published events returned by the broker as unroutable",
+    ["service", "routing_key"],
+)
 DLQ_MESSAGES = Gauge("dlq_messages", "Messages sitting in a DLQ", ["queue"])
 
 

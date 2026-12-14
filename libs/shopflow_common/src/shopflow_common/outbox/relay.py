@@ -6,6 +6,7 @@ from typing import Any
 
 import structlog
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 from shopflow_common import metrics
@@ -143,10 +144,19 @@ class OutboxRelay:
         return published
 
     async def run(self) -> None:
-        """Loop until cancelled."""
+        """Loop until cancelled. Errors in one iteration never kill the loop."""
         try:
             while True:
-                n = await self.run_once()
+                try:
+                    n = await self.run_once()
+                except Exception as exc:  # noqa: BLE001 - CancelledError is not an Exception
+                    self._failures += 1
+                    log.error("outbox_iteration_failed", service=self._service, exc_info=True)
+                    if isinstance(exc, DBAPIError | OSError):
+                        # Possibly a dead connection: release leadership so it is re-acquired.
+                        await self._drop_lock_conn()
+                    await asyncio.sleep(backoff_delay(self._failures))
+                    continue
                 if self._failures:
                     await asyncio.sleep(backoff_delay(self._failures))
                 elif n == 0:

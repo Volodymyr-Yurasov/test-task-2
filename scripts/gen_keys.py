@@ -70,6 +70,13 @@ def token() -> str:
     return secrets.token_urlsafe(32)
 
 
+# Consumer topology, pre-declared at broker start. Services only declare passively.
+QUEUE_BINDINGS: dict[str, list[str]] = {
+    "orders.events": ["reservation.expired.v1"],
+    "notifications.events": ["order.confirmed.v1", "order.cancelled.v1", "payment.refunded.v1"],
+}
+
+
 def definitions() -> dict:
     perms = []
     topic_perms = []
@@ -124,8 +131,28 @@ def definitions() -> dict:
         "parameters": [],
         "global_parameters": [],
         "policies": [],
-        "queues": [],
-        "bindings": [],
+        "queues": [
+            {
+                "name": q,
+                "vhost": "/",
+                "durable": True,
+                "auto_delete": False,
+                "arguments": {"x-single-active-consumer": True},
+            }
+            for q in QUEUE_BINDINGS
+        ],
+        "bindings": [
+            {
+                "source": "shopflow.events",
+                "vhost": "/",
+                "destination": q,
+                "destination_type": "queue",
+                "routing_key": key,
+                "arguments": {},
+            }
+            for q, keys in QUEUE_BINDINGS.items()
+            for key in keys
+        ],
         "exchanges": [
             {
                 "name": "shopflow.events",

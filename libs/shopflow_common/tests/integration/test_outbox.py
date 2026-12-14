@@ -1,6 +1,7 @@
 import asyncio
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 
 import aio_pika
 import pytest
@@ -17,7 +18,7 @@ from shopflow_common.outbox import (
     add_event,
 )
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 pytestmark = pytest.mark.integration
 
@@ -247,3 +248,79 @@ async def test_permanent_failure_marks_failed_and_continues(session_maker: SM) -
         ).all()
     assert [r[1] for r in rows] == [False, True, False]
     assert all(r[2] is not None for r in rows)
+
+
+async def test_unroutable_message_is_counted_and_send_succeeds(rabbit: Rabbit) -> None:
+    key = f"nobody.listens.{uuid.uuid4().hex}.v1"
+    row = OutboxRow(
+        id=1,
+        message_id=uuid.uuid4(),
+        aggregate_id=uuid.uuid4(),
+        aggregate_seq=1,
+        routing_key=key,
+        body={"x": 1},
+        headers={},
+        sink="amqp",
+        created_at=datetime.now(UTC),
+    )
+    # Dedicated exchange without bindings (other tests leave "#" queues on shopflow.events).
+    conn = await aio_pika.connect(rabbit.url)
+    ch = await conn.channel()
+    await ch.declare_exchange("shopflow.unbound", aio_pika.ExchangeType.TOPIC, durable=True)
+    await conn.close()
+    sink = AmqpSink(rabbit.url, "shopflow.unbound", timeout=2, service="orders")
+    try:
+        await asyncio.wait_for(sink.send(row), timeout=10)  # must neither raise nor hang
+        await asyncio.wait_for(sink.send(row), timeout=10)  # channel still usable afterwards
+    finally:
+        await sink.close()
+    counter = metrics.OUTBOX_UNROUTABLE.labels(service="orders", routing_key=key)
+    assert counter._value.get() == 2
+
+
+async def test_relay_survives_db_errors_in_loop(
+    session_maker: SM, pg_url: str, rabbit: Rabbit
+) -> None:
+    admin = create_async_engine(pg_url)
+    admin_sm = async_sessionmaker(admin, expire_on_commit=False)
+    relay = _relay(session_maker, rabbit)
+    task = asyncio.create_task(relay.run())
+
+    async def unpublished() -> int:
+        async with admin_sm() as s:
+            return int(
+                (
+                    await s.execute(text("SELECT count(*) FROM outbox WHERE published_at IS NULL"))
+                ).scalar_one()
+            )
+
+    async def wait_drained() -> None:
+        for _ in range(150):
+            if await unpublished() == 0:
+                return
+            await asyncio.sleep(0.1)
+        raise AssertionError("outbox not drained")
+
+    try:
+        await _add(admin_sm)
+        await wait_drained()
+        assert relay.is_leader
+        # Kill every backend except ours and the relay's lock holder: the relay's pooled
+        # session connections are now stale.
+        async with admin.begin() as conn:
+            await conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND pid <> pg_backend_pid() "
+                    "AND pid NOT IN (SELECT pid FROM pg_locks WHERE locktype = 'advisory')"
+                )
+            )
+        await asyncio.sleep(0.3)
+        await _add(admin_sm)
+        await wait_drained()
+        assert not task.done()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await relay.close()
+        await admin.dispose()

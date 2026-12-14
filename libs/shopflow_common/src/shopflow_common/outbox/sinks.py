@@ -5,9 +5,18 @@ import json
 from typing import Protocol
 
 import aio_pika
-from aio_pika.abc import AbstractChannel, AbstractExchange, AbstractRobustConnection
+import structlog
+from aio_pika.abc import (
+    AbstractChannel,
+    AbstractExchange,
+    AbstractRobustConnection,
+)
+from aiormq.abc import DeliveredMessage
 
+from shopflow_common import metrics
 from shopflow_common.outbox.models import OutboxRow
+
+log = structlog.get_logger()
 
 
 class PermanentDeliveryError(Exception):
@@ -29,8 +38,14 @@ class AmqpSink:
     """
 
     def __init__(
-        self, amqp_url: str, exchange: str = "shopflow.events", *, timeout: float = 5.0
+        self,
+        amqp_url: str,
+        exchange: str = "shopflow.events",
+        *,
+        timeout: float = 5.0,
+        service: str = "unknown",
     ) -> None:
+        self._service = service
         self._url = amqp_url
         self._exchange_name = exchange
         self._timeout = timeout
@@ -72,8 +87,21 @@ class AmqpSink:
             message_id=str(row.message_id),
             headers=dict(row.headers),
         )
-        # With publisher confirms, publish() returns only after the broker's ack.
-        await exchange.publish(message, routing_key=row.routing_key, timeout=self._timeout)
+        # With publisher confirms, publish() returns only after the broker's ack. With
+        # mandatory=True an unroutable message is returned (basic.return) and still acked;
+        # aio-pika then returns the DeliveredMessage instead of an ack frame. That is not a
+        # delivery failure: nobody subscribes to this event type (yet), so it is counted and
+        # the row is marked published.
+        result = await exchange.publish(
+            message, routing_key=row.routing_key, mandatory=True, timeout=self._timeout
+        )
+        if isinstance(result, DeliveredMessage):
+            log.warning(
+                "outbox_unroutable", routing_key=row.routing_key, message_id=str(row.message_id)
+            )
+            metrics.OUTBOX_UNROUTABLE.labels(
+                service=self._service, routing_key=row.routing_key
+            ).inc()
 
     async def close(self) -> None:
         conn, self._connection, self._channel, self._exchange = self._connection, None, None, None
