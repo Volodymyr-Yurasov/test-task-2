@@ -20,6 +20,8 @@ dependencies = [
     "opentelemetry-instrumentation-aio-pika>=0.49b0",
     "aio-pika>=9.4",
     "httpx>=0.27",
+    "pyjwt[crypto]>=2.9",
+    "cryptography>=43",
 ]
 
 [build-system]
