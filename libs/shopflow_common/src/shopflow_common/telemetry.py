@@ -35,8 +35,8 @@ def setup_telemetry(app: FastAPI | None, service_name: str, engine: AsyncEngine 
     if app is not None and not getattr(app.state, "_otel_instrumented", False):
         FastAPIInstrumentor.instrument_app(app)
         app.state._otel_instrumented = True
-    if engine is not None and not getattr(engine, "_otel_instrumented", False):
+    if engine is not None and not getattr(engine.sync_engine, "_otel_instrumented", False):
         SQLAlchemyInstrumentor().instrument(  # type: ignore[no-untyped-call]
             engine=engine.sync_engine
         )
-        engine._otel_instrumented = True  # type: ignore[attr-defined]
+        engine.sync_engine._otel_instrumented = True  # type: ignore[attr-defined]
