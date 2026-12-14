@@ -263,3 +263,29 @@ def test_guard_catches_modified_real_payload() -> None:
     assert "payload.total_cents: type changed from integer to string" in check_compatible(
         snapshot, retyped
     )
+
+
+def _union(*branches: dict[str, Any]) -> dict[str, Any]:
+    return _schema({"x": {"anyOf": list(branches)}}, [])
+
+
+def _arr(item: str) -> dict[str, Any]:
+    return {"type": "array", "items": {"type": item}}
+
+
+def _obj(field_type: str) -> dict[str, Any]:
+    return _schema({"f": {"type": field_type}}, [])
+
+
+def test_union_with_same_key_branches() -> None:
+    both = _union(_arr("integer"), _arr("string"))
+    assert check_compatible(both, both) == []
+    changed = _union(_arr("integer"), _arr("boolean"))
+    assert check_compatible(both, changed) == ["x[]: type changed from string to boolean"]
+    assert check_compatible(_union(_arr("string"), _arr("integer")), both) == []
+
+    objs = _union(_obj("integer"), _obj("string"))
+    assert check_compatible(objs, objs) == []
+    assert check_compatible(objs, _union(_obj("integer"), _obj("boolean"))) == [
+        "x.f: type changed from string to boolean"
+    ]

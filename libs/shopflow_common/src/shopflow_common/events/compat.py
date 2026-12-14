@@ -71,15 +71,23 @@ def _compare(
     if old_br is not None or new_br is not None:
         old_list = old_br if old_br is not None else [old]
         new_list = new_br if new_br is not None else [new]
-        new_by_key = {_branch_key(b, new_root): b for b in new_list}
+        new_by_key: dict[tuple[Any, ...], list[Schema]] = {}
+        for b in new_list:
+            new_by_key.setdefault(_branch_key(b, new_root), []).append(b)
         problems: list[str] = []
         for branch in old_list:
             key = _branch_key(branch, old_root)
-            match = new_by_key.get(key)
-            if match is None:
+            candidates = new_by_key.get(key, [])
+            if not candidates:
                 problems.append(f"{where}: union branch removed ({key[1]})")
+                continue
+            results = [_compare(branch, old_root, c, new_root, path, seen) for c in candidates]
+            best = min(range(len(results)), key=lambda i: len(results[i]))
+            if not results[best]:
+                # Each new branch can satisfy at most one old branch.
+                del candidates[best]
             else:
-                problems += _compare(branch, old_root, match, new_root, path, seen)
+                problems += results[best]
         return problems
 
     old = _resolve(old, old_root)
