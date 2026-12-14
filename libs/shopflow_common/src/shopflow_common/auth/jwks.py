@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -29,6 +30,8 @@ class JwksVerifier:
         cache_ttl: float = 300,
         min_refetch_interval: float = 30,
         leeway: float = 30,
+        max_stale: float = 24 * 3600,
+        clock: Callable[[], float] = time.monotonic,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._url = jwks_url
@@ -37,6 +40,8 @@ class JwksVerifier:
         self._cache_ttl = cache_ttl
         self._min_refetch = min_refetch_interval
         self._leeway = leeway
+        self._max_stale = max_stale
+        self._now = clock
         self._http = http_client or httpx.AsyncClient(timeout=5.0)
         self._keys: dict[str, RSAPublicKey] = {}
         self._loaded_at: float | None = None  # monotonic time of last successful fetch
@@ -91,7 +96,10 @@ class JwksVerifier:
         )
 
     def _fresh(self) -> bool:
-        return self._loaded_at is not None and time.monotonic() - self._loaded_at < self._cache_ttl
+        return self._loaded_at is not None and self._now() - self._loaded_at < self._cache_ttl
+
+    def _within_stale(self) -> bool:
+        return self._loaded_at is not None and self._now() - self._loaded_at < self._max_stale
 
     async def _key_for(self, kid: str) -> RSAPublicKey:
         if self._fresh() and kid in self._keys:
@@ -103,13 +111,14 @@ class JwksVerifier:
                 pass
             elif not self._fresh() or kid not in self._keys:
                 await self._refetch_locked()
-        # Keys are only usable while the cache is valid (outage fallback = cached keys in TTL).
-        if self._fresh() and kid in self._keys:
+        # Stale-if-error: a KNOWN kid keeps verifying for up to max_stale after the last
+        # successful fetch; an unknown kid is never validated by stale keys.
+        if kid in self._keys and (self._fresh() or self._within_stale()):
             return self._keys[kid]
         raise InvalidToken(f"no usable key for kid {kid!r}")
 
     async def _refetch_locked(self) -> None:
-        now = time.monotonic()
+        now = self._now()
         if self._last_attempt is not None and now - self._last_attempt < self._min_refetch:
             return
         self._last_attempt = now
@@ -122,7 +131,7 @@ class JwksVerifier:
             log.warning("jwks_fetch_failed", url=self._url, error=str(exc))
             return
         self._keys = keys
-        self._loaded_at = time.monotonic()
+        self._loaded_at = self._now()
         self._generation += 1
 
     @staticmethod

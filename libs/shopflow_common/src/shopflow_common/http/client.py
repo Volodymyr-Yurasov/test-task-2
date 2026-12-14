@@ -29,6 +29,7 @@ def make_client(
     token_client: ServiceTokenClient | None,
     *,
     timeout: float = 5.0,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> httpx.AsyncClient:
     auth = ServiceTokenAuth(token_client) if token_client is not None else None
-    return httpx.AsyncClient(base_url=base_url, timeout=timeout, auth=auth)
+    return httpx.AsyncClient(base_url=base_url, timeout=timeout, auth=auth, transport=transport)

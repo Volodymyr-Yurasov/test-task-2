@@ -158,6 +158,42 @@ _SCOPED = Depends(require_scopes("x:read", "x:write"))
 _ANY = Depends(current_claims)
 
 
+class _Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+async def test_jwks_outage_uses_stale_keys_within_max_stale() -> None:
+    k1 = generate_rsa_keypair()
+    server = FakeJwksServer((k1.public_key(), "k1"))
+    clock = _Clock()
+    v = _verifier(server, clock=clock, max_stale=3600)
+    tok = mint_token(k1, "k1", sub="u", token_type="user")
+    await v.verify(tok)
+    server.fail = True
+    clock.t += 301  # TTL expired, refresh now fails
+    assert (await v.verify(tok)).sub == "u"
+    # an unknown kid is never validated by stale keys
+    with pytest.raises(InvalidToken):
+        await v.verify(mint_token(k1, "unknown", sub="u", token_type="user"))
+
+
+async def test_jwks_outage_beyond_max_stale_rejects() -> None:
+    k1 = generate_rsa_keypair()
+    server = FakeJwksServer((k1.public_key(), "k1"))
+    clock = _Clock()
+    v = _verifier(server, clock=clock, max_stale=3600)
+    tok = mint_token(k1, "k1", sub="u", token_type="user")
+    await v.verify(tok)
+    server.fail = True
+    clock.t += 3601
+    with pytest.raises(InvalidToken):
+        await v.verify(tok)
+
+
 def _app(v: JwksVerifier) -> FastAPI:
     app = FastAPI()
     install_verifier(app, v)
@@ -288,20 +324,18 @@ async def test_client_retries_once_on_401() -> None:
         seen.append(auth)
         return httpx.Response(401 if auth == "Bearer tok1" else 200)
 
-    client = make_client("http://catalog", stc)
-    client._transport = httpx.MockTransport(api)  # noqa: SLF001
+    client = make_client("http://catalog", stc, transport=httpx.MockTransport(api))
     r = await client.get("/products")
     assert r.status_code == 200
     assert seen == ["Bearer tok1", "Bearer tok2"]
 
     # persistent 401 -> only one retry, then the 401 is returned
     seen.clear()
-    client2 = make_client("http://catalog", stc)
 
     def always_401(request: httpx.Request) -> httpx.Response:
         seen.append("x")
         return httpx.Response(401)
 
-    client2._transport = httpx.MockTransport(always_401)  # noqa: SLF001
+    client2 = make_client("http://catalog", stc, transport=httpx.MockTransport(always_401))
     assert (await client2.get("/p")).status_code == 401
     assert len(seen) == 2
