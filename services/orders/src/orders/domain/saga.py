@@ -3,8 +3,13 @@
 ``decide(state, input, now)`` returns the next state and the commands to run. It never does
 I/O and never reads the clock: the runner passes ``now`` (timezone-aware UTC), executes the
 emitted command and feeds the outcome back as ``StepSucceeded``/``StepFailed`` for
-``state.step``. At most one step is in flight at a time, except late-success compensations
-(VOID/REFUND for payment callbacks after the saga gave up), which are fire-and-forget.
+``state.step``. Exactly one step is in flight at a time.
+
+Late payment success after the saga gave up (``authorized``/``captured`` callback while
+COMPENSATING or CANCELLED) is folded into the undo chain: while COMPENSATING, VOID/REFUND is
+queued right after the current step (unless already covered); a CANCELLED saga re-enters
+COMPENSATING with just VOID/REFUND and returns to CANCELLED/DONE without re-emitting CANCEL.
+So late compensations get the same never-give-up retry as any other compensation.
 
 Forward path::
 
@@ -278,11 +283,33 @@ def _compensation_failed(state: SagaState, inp: StepFailed, now: datetime) -> De
     if inp.retryable:
         return _retry(state, now)  # compensations never give up
     if state.step is Step.VOID:
-        # 409: the payment is already captured, so it has to be refunded instead.
-        new = replace(state, step=Step.REFUND, captured=True, attempts=1)
+        # 409: the payment is already captured, so it has to be refunded instead. A REFUND
+        # already queued by a captured callback is dropped: this one replaces it.
+        rest = tuple(s for s in state.compensations if s is not Step.REFUND)
+        new = replace(state, step=Step.REFUND, compensations=rest, captured=True, attempts=1)
         return new, [_command(new, Step.REFUND)]
-    # Any other permanent refusal (already released/returned/refunded): nothing left to undo.
+    if state.step is Step.RELEASE:
+        # 409: the reservation is already committed (e.g. an ambiguous COMMIT that actually
+        # succeeded), so the stock has to be returned instead.
+        new = replace(state, step=Step.RETURN_STOCK, attempts=1)
+        return new, [_command(new, Step.RETURN_STOCK)]
+    # Any other permanent refusal (already returned/refunded): nothing left to undo.
     return _next_compensation(state)
+
+
+def _late_compensation(state: SagaState, undo: Step) -> Decision:
+    """Fold a late VOID/REFUND into the undo chain of a COMPENSATING or CANCELLED saga."""
+    if state.status is SagaStatus.CANCELLED:
+        new = replace(
+            state, status=SagaStatus.COMPENSATING, step=undo, compensations=(), attempts=1
+        )
+        return new, [_command(new, undo)]
+    covering = {Step.VOID, Step.REFUND} if undo is Step.VOID else {Step.REFUND}
+    if state.step in covering or covering & set(state.compensations):
+        return state, []
+    # Queue right after the step in flight; a pending VOID is superseded by REFUND.
+    rest = tuple(s for s in state.compensations if s is not Step.VOID or undo is Step.VOID)
+    return replace(state, compensations=(undo, *rest)), []
 
 
 def _on_callback(state: SagaState, inp: PaymentCallback) -> Decision:
@@ -294,12 +321,11 @@ def _on_callback(state: SagaState, inp: PaymentCallback) -> Decision:
         payment_id=state.payment_id or inp.payment_id,
     )
     if state.status in (SagaStatus.COMPENSATING, SagaStatus.CANCELLED):
-        # Late success after giving up: undo it, leave the saga where it is.
+        # Late success after giving up: undo it through the compensation chain.
         if inp.kind == "authorized":
-            return state, [_command(state, Step.VOID)]
+            return _late_compensation(state, Step.VOID)
         if inp.kind == "captured":
-            state = replace(state, captured=True)
-            return state, [_command(state, Step.REFUND)]
+            return _late_compensation(replace(state, captured=True), Step.REFUND)
         return state, []
     if state.status is not SagaStatus.RUNNING:
         return state, []

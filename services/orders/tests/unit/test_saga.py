@@ -439,10 +439,10 @@ def test_void_409_switches_to_refund() -> None:
 
 
 def test_non_retryable_failure_of_other_compensation_moves_on() -> None:
-    state, _ = decide(at_commit(), StepFailed(Step.COMMIT, retryable=False), T0)
+    state, _ = decide(at_capture(), StepFailed(Step.CAPTURE, retryable=False), T0)
     state, cmds = decide(state, StepSucceeded(Step.VOID), T0)
-    assert state.step is Step.RELEASE
-    state, cmds = decide(state, StepFailed(Step.RELEASE, retryable=False), T0)
+    assert state.step is Step.RETURN_STOCK
+    state, cmds = decide(state, StepFailed(Step.RETURN_STOCK, retryable=False), T0)
     assert steps(cmds) == [Step.CANCEL]
 
 
@@ -459,7 +459,12 @@ def cancelled_after_auth_timeout() -> SagaState:
 def test_late_authorized_after_cancel_emits_void() -> None:
     state = cancelled_after_auth_timeout()
     new, cmds = decide(state, cb("authorized"), LATER)
-    assert new.status is SagaStatus.CANCELLED
+    # re-enters COMPENSATING with only VOID so the normal retry applies
+    assert new.status is SagaStatus.COMPENSATING
+    assert new.step is Step.VOID
+    assert new.compensations == ()
+    assert new.attempts == 1
+    assert new.failure_reason == state.failure_reason
     assert steps(cmds) == [Step.VOID]
     assert cmds[0].idempotency_key == f"{ORDER_ID}:void"
     assert cmds[0].payload == {"order_id": str(ORDER_ID)}
@@ -468,7 +473,9 @@ def test_late_authorized_after_cancel_emits_void() -> None:
 def test_late_captured_after_cancel_emits_refund() -> None:
     state = cancelled_after_auth_timeout()
     new, cmds = decide(state, cb("captured"), LATER)
-    assert new.status is SagaStatus.CANCELLED
+    assert new.status is SagaStatus.COMPENSATING
+    assert new.step is Step.REFUND
+    assert new.compensations == ()
     assert new.captured is True
     assert steps(cmds) == [Step.REFUND]
     assert cmds[0].idempotency_key == f"{ORDER_ID}:refund"
@@ -479,14 +486,118 @@ def test_late_captured_after_cancel_emits_refund() -> None:
     }
 
 
-@pytest.mark.parametrize("kind", ["authorized", "captured"])
-def test_late_callback_while_compensating(kind: str) -> None:
-    state, _ = decide(at_await_auth(), DeadlineExpired(), LATER)
+def test_late_refund_after_cancel_retries_and_ends_cancelled_without_cancel() -> None:
+    state, cmds = decide(cancelled_after_auth_timeout(), cb("captured", callback_id="cb9"), LATER)
+    state, cmds = decide(state, StepFailed(Step.REFUND, retryable=True), LATER)
+    assert steps(cmds) == [Step.REFUND]
+    assert cmds[0].not_before == LATER + timedelta(seconds=0.5)
+    assert cmds[0].idempotency_key == f"{ORDER_ID}:refund"
+    state, cmds = decide(state, StepSucceeded(Step.REFUND), LATER)
+    assert cmds == []  # no second CANCEL: the order is already cancelled
+    assert state.status is SagaStatus.CANCELLED
+    assert state.step is Step.DONE
+
+
+def test_late_void_after_cancel_is_retried_then_ends_cancelled() -> None:
+    state, cmds = decide(cancelled_after_auth_timeout(), cb("authorized"), LATER)
+    for attempt in (1, 2, 3):
+        state, cmds = decide(state, StepFailed(Step.VOID, retryable=True), LATER)
+        assert steps(cmds) == [Step.VOID]
+        assert cmds[0].not_before == LATER + backoff(attempt)
+    final, ran = drive_chain(state, cmds, LATER)
+    assert ran == [Step.VOID]
+    assert final.status is SagaStatus.CANCELLED
+    assert final.step is Step.DONE
+
+
+def _compensating_at(step: Step) -> SagaState:
+    state, cmds = decide(at_await_auth(), DeadlineExpired(), LATER)
+    while state.step is not step:
+        state, cmds = decide(state, StepSucceeded(state.step), LATER)
+    return state
+
+
+def test_late_captured_while_release_runs_refund_before_cancel() -> None:
+    state = _compensating_at(Step.RELEASE)
+    state, cmds = decide(state, cb("captured"), LATER)
+    assert cmds == []  # queued behind the step in flight
+    assert state.step is Step.RELEASE
+    assert state.compensations == (Step.REFUND, Step.CANCEL)
+    # the in-flight RELEASE failing transiently keeps the queued REFUND
+    state, cmds = decide(state, StepFailed(Step.RELEASE, retryable=True), LATER)
+    final, ran = drive_chain(state, cmds, LATER)
+    assert ran == [Step.RELEASE, Step.REFUND, Step.CANCEL]
+    assert final.status is SagaStatus.CANCELLED
+
+
+def test_late_authorized_while_release_queues_void() -> None:
+    state = _compensating_at(Step.RELEASE)
+    state, cmds = decide(state, cb("authorized"), LATER)
+    assert cmds == []
+    final, ran = drive_chain(state, [Command(Step.RELEASE, f"{ORDER_ID}:release")], LATER)
+    assert ran == [Step.RELEASE, Step.VOID, Step.CANCEL]
+    assert final.status is SagaStatus.CANCELLED
+
+
+def test_late_authorized_while_void_in_flight_is_covered() -> None:
+    state = _compensating_at(Step.VOID)
+    new, cmds = decide(state, cb("authorized"), LATER)
+    assert cmds == []
+    assert new.step is Step.VOID
+    assert new.compensations == state.compensations
+
+
+def test_late_callback_while_refund_queued_or_running_is_covered() -> None:
+    state = _compensating_at(Step.RELEASE)
+    state, _ = decide(state, cb("captured"), LATER)
+    for kind in ("captured", "authorized"):
+        new, cmds = decide(state, cb(kind), LATER)
+        assert cmds == []
+        assert new.compensations == (Step.REFUND, Step.CANCEL)
+
+
+def test_captured_while_void_in_flight_then_void_409_refunds_once() -> None:
+    state = _compensating_at(Step.VOID)
+    state, cmds = decide(state, cb("captured"), LATER)
+    assert cmds == []
+    assert state.compensations == (Step.REFUND, Step.RELEASE, Step.CANCEL)
+    state, cmds = decide(state, StepFailed(Step.VOID, retryable=False), LATER)
+    assert state.step is Step.REFUND
+    assert state.compensations == (Step.RELEASE, Step.CANCEL)
+    assert cmds[0].idempotency_key == f"{ORDER_ID}:refund"
+    assert cmds[0].payload["amount_cents"] == AMOUNT
+    final, ran = drive_chain(state, cmds, LATER)
+    assert ran == [Step.REFUND, Step.RELEASE, Step.CANCEL]
+    assert final.status is SagaStatus.CANCELLED
+
+
+def test_captured_while_void_in_flight_then_void_ok_still_refunds() -> None:
+    state = _compensating_at(Step.VOID)
+    state, _ = decide(state, cb("captured"), LATER)
+    final, ran = drive_chain(state, [Command(Step.VOID, f"{ORDER_ID}:void")], LATER)
+    assert ran == [Step.VOID, Step.REFUND, Step.RELEASE, Step.CANCEL]
+    assert final.status is SagaStatus.CANCELLED
+
+
+def test_ambiguous_commit_release_409_switches_to_return_stock() -> None:
+    state = at_commit()
+    for _ in range(MAX_FORWARD_ATTEMPTS):
+        state, cmds = decide(state, StepFailed(Step.COMMIT, retryable=True), T0)
     assert state.status is SagaStatus.COMPENSATING
-    new, cmds = decide(state, cb(kind), LATER)
-    assert new.status is SagaStatus.COMPENSATING
-    assert new.step is state.step
-    assert steps(cmds) == [Step.VOID if kind == "authorized" else Step.REFUND]
+    assert state.failure_reason == "internal_error"
+    assert steps(cmds) == [Step.VOID]
+    state, cmds = decide(state, StepSucceeded(Step.VOID), T0)
+    assert steps(cmds) == [Step.RELEASE]
+    state, cmds = decide(state, StepFailed(Step.RELEASE, retryable=False), T0)
+    assert state.step is Step.RETURN_STOCK
+    assert state.attempts == 1
+    assert state.compensations == (Step.CANCEL,)
+    assert steps(cmds) == [Step.RETURN_STOCK]
+    assert cmds[0].idempotency_key == f"{ORDER_ID}:return_stock"
+    assert cmds[0].payload == {"reservation_id": str(RES_ID)}
+    final, ran = drive_chain(state, cmds)
+    assert ran == [Step.RETURN_STOCK, Step.CANCEL]
+    assert final.status is SagaStatus.CANCELLED
 
 
 @pytest.mark.parametrize("kind", ["failed", "voided"])
