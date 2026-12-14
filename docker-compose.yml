@@ -365,6 +365,50 @@ services:
       - rabbit_orders_password
       - client_orders_secret
 
+  gateway-api:
+    build:
+      context: .
+      dockerfile: services/gateway/Dockerfile
+    # The ONLY public entry point: every other service is reachable only on the compose
+    # network (their 127.0.0.1 ports are for local debugging).
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+      REDIS_URL: redis://redis:6379/0
+      JWKS_URL: http://identity-api:8000/.well-known/jwks.json
+      TOKEN_URL: http://identity-api:8000/oauth/token
+      IDENTITY_URL: http://identity-api:8000
+      ORDERS_URL: http://orders-api:8000
+      CATALOG_URL: http://catalog-api:8000
+      PAYMENTS_URL: http://payments-api:8000
+    depends_on:
+      redis:
+        condition: service_healthy
+      identity-api:
+        condition: service_healthy
+      orders-api:
+        condition: service_healthy
+      catalog-api:
+        condition: service_healthy
+      payments-api:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    secrets:
+      - client_gateway_secret   # service token: payments:read, catalog:read (aggregation)
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
   notifications-migrate:
     build:
       context: .
