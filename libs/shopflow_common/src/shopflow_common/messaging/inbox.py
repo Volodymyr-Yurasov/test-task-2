@@ -57,6 +57,7 @@ def inbox_tables(metadata: MetaData) -> InboxTables:
             "aggregate_seq",
             postgresql_where=text("status = 'parked'"),
         ),
+        Index("ix_inbox_received_at", "received_at"),  # retention (prune) and gap sweeps
     )
     position = Table(
         POSITION_TABLE,

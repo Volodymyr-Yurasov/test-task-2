@@ -1,9 +1,18 @@
 from datetime import UTC, datetime
 
 import pytest
-from shopflow_common.messaging.consumer import DeadLetter, Retry, retry_decision
+from aiormq.exceptions import AMQPConnectionError
+from shopflow_common.messaging.consumer import (
+    DEFAULT_RETRY_DELAYS,
+    DeadLetter,
+    EventConsumer,
+    Retry,
+    is_infrastructure_error,
+    retry_decision,
+)
 from shopflow_common.messaging.dlq import replay_headers
 from shopflow_common.messaging.inbox import Duplicate, Park, Process, decide_order
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 
 pytestmark = pytest.mark.unit
 
@@ -24,15 +33,17 @@ def test_decide_order(last: int, seq: int, expected: object) -> None:
     assert decide_order(last, seq) == expected
 
 
-def test_retry_decision_walks_levels_then_dead_letters() -> None:
+def test_retry_decision_five_handler_runs_then_dead_letter() -> None:
+    # x-retry-count = retries so far; the failing run is attempt count+1.
     assert retry_decision({}, "orders", max_attempts=5) == Retry("orders.retry.1", 1)
     assert retry_decision({"x-retry-count": 1}, "orders", max_attempts=5) == Retry(
         "orders.retry.2", 2
     )
-    assert retry_decision({"x-retry-count": "4"}, "orders", max_attempts=5) == Retry(
-        "orders.retry.5", 5
+    assert retry_decision({"x-retry-count": "3"}, "orders", max_attempts=5) == Retry(
+        "orders.retry.4", 4
     )
-    assert retry_decision({"x-retry-count": 5}, "orders", max_attempts=5) == DeadLetter(
+    # the 5th failure (4 retries already used) goes to the DLQ
+    assert retry_decision({"x-retry-count": 4}, "orders", max_attempts=5) == DeadLetter(
         "orders.dlq"
     )
     assert retry_decision({"x-retry-count": 9}, "orders", max_attempts=5) == DeadLetter(
@@ -41,7 +52,35 @@ def test_retry_decision_walks_levels_then_dead_letters() -> None:
     assert retry_decision({"x-retry-count": b"junk"}, "orders", max_attempts=5) == Retry(
         "orders.retry.1", 1
     )
-    assert retry_decision({}, "orders", max_attempts=0) == DeadLetter("orders.dlq")
+    assert retry_decision({}, "orders", max_attempts=1) == DeadLetter("orders.dlq")
+
+
+def test_default_retry_levels_match_spec() -> None:
+    assert DEFAULT_RETRY_DELAYS == (1, 2, 4, 8)
+    with pytest.raises(ValueError):
+        EventConsumer("orders", None, {}, amqp_url="amqp://x", max_attempts=6)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("exc", "infra"),
+    [
+        (OperationalError("select", {}, Exception("conn")), True),
+        (DBAPIError("select", {}, Exception("x"), connection_invalidated=True), True),
+        (ConnectionRefusedError(), True),
+        (AMQPConnectionError("down"), True),
+        (TimeoutError(), True),
+        (RuntimeError("bug"), False),
+        (ValueError("bad"), False),
+    ],
+)
+def test_infrastructure_error_classification(exc: BaseException, infra: bool) -> None:
+    assert is_infrastructure_error(exc) is infra
+
+
+def test_handler_side_integrity_error_is_a_handler_failure() -> None:
+    err = IntegrityError("insert", {}, Exception("dup"))
+    assert is_infrastructure_error(err)  # outside the handler: our own SQL
+    assert not is_infrastructure_error(err, in_handler=True)  # handler logic error
 
 
 def test_replay_headers_strip_retry_and_death_info() -> None:

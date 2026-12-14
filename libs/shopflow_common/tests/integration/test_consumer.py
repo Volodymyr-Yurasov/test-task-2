@@ -104,7 +104,7 @@ async def queue_size(url: str, name: str) -> int:
 @pytest_asyncio.fixture
 async def service(rabbit: Rabbit) -> AsyncIterator[str]:
     name = f"t{uuid.uuid4().hex[:10]}"
-    await declare_consumer_topology(rabbit.url, name, [KEY, "order.confirmed.v1"])
+    await declare_consumer_topology(rabbit.url, name, ["order.#", "payment.#"])
     yield name
     await delete_consumer_topology(rabbit.url, name)
 
@@ -247,12 +247,12 @@ async def test_failing_handler_goes_to_dlq_after_5_attempts(
     await eventually(lambda: _queue_has(rabbit.url, f"{service}.dlq", 1), within=20)
     msgs = await dlq.list_messages(rabbit.url, service)
     m = _dlq_message(msgs, body["message_id"])
-    assert len(calls) == 6  # first delivery + 5 retries
-    assert m.headers["x-retry-count"] == 5
+    assert len(calls) == 5  # "failed 5 times": first delivery + 4 retries
+    assert m.headers["x-retry-count"] == 4
     assert m.headers["x-death-reason"] == "RuntimeError: handler exploded"
     assert "x-failed-at" in m.headers
     death_queues = sorted(d["queue"] for d in m.headers["x-death"])
-    assert death_queues == [f"{service}.retry.{n}" for n in range(1, 6)]  # one pass per level
+    assert death_queues == [f"{service}.retry.{n}" for n in range(1, 5)]  # one pass per level
     assert all(d["count"] == 1 for d in m.headers["x-death"])
     assert json.loads(m.body) == body  # original body
     assert metrics.DLQ_MESSAGES.labels(queue=f"{service}.dlq")._value.get() == 1
@@ -286,7 +286,7 @@ async def test_handler_and_inbox_rollback_together(
     body = envelope(agg, 1)
     await publish(rabbit.url, body)
     await eventually(lambda: _queue_has(rabbit.url, f"{service}.dlq", 1))
-    assert calls == 2  # first delivery + 1 retry
+    assert calls == 1  # max_attempts=1: the first failure goes to the DLQ
     assert await scalar(session_maker, "SELECT count(*) FROM side_effect") == 0
     assert (
         await scalar(session_maker, "SELECT count(*) FROM inbox WHERE aggregate_id=:a", a=agg) == 0
@@ -331,30 +331,20 @@ async def test_poison_message_goes_to_dlq_without_retries(
     session_maker: SM, rabbit: Rabbit, service: str, start: Runner
 ) -> None:
     seen, handler = recorder()
-    await start(service, {KEY: handler})  # no handler for order.confirmed.v1
+    await start(service, {KEY: handler})
     agg = uuid.uuid4()
     unknown = envelope(agg, 1, event_type="order.teleported")
     invalid = envelope(agg, 1, payload={"order_id": "not-a-uuid"})
-    unhandled = envelope(agg, 1, event_type="order.confirmed", payload=None)
-    unhandled["payload"] = {
-        "order_id": str(agg),
-        "user_id": str(uuid.uuid4()),
-        "total_cents": 100,
-        "reservation_id": str(uuid.uuid4()),
-        "payment_id": str(uuid.uuid4()),
-    }
     await publish(rabbit.url, unknown)
     await publish(rabbit.url, invalid)
-    await publish(rabbit.url, unhandled, routing_key="order.confirmed.v1")
     await publish(rabbit.url, b"{not json")
     odd: dict[str, Any] = {"message_id": str(uuid.uuid4()), "type": ["order"], "version": 1}
     await publish(rabbit.url, odd)
-    await eventually(lambda: _queue_has(rabbit.url, f"{service}.dlq", 5))
+    await eventually(lambda: _queue_has(rabbit.url, f"{service}.dlq", 4))
     msgs = await dlq.list_messages(rabbit.url, service)
     reasons = {m.message_id: str(m.headers["x-death-reason"]) for m in msgs}
     assert "UnknownEventError" in reasons[unknown["message_id"]]
     assert "ValidationError" in reasons[invalid["message_id"]]
-    assert "no handler" in reasons[unhandled["message_id"]]
     assert reasons[odd["message_id"]].startswith("TypeError")
     assert all("x-retry-count" not in m.headers for m in msgs)  # never retried
     assert all("x-death" not in m.headers for m in msgs)
@@ -501,7 +491,7 @@ async def _broker_up(url: str) -> bool:
     return True
 
 
-async def test_database_error_is_retried(
+async def test_database_outage_longer_than_retry_window_does_not_dlq(
     session_maker: SM, rabbit: Rabbit, service: str, start: Runner
 ) -> None:
     seen, handler = recorder()
@@ -510,11 +500,166 @@ async def test_database_error_is_retried(
         await s.execute(text("ALTER TABLE inbox RENAME TO inbox_offline"))
     try:
         await publish(rabbit.url, envelope(uuid.uuid4(), 1))
-        await asyncio.sleep(0.25)  # first attempts fail on the missing table
+        # The test retry window is 50+100+200+400 ms; the outage lasts far longer.
+        await asyncio.sleep(2.5)
         assert seen == []
+        assert await queue_size(rabbit.url, f"{service}.dlq") == 0
     finally:
         async with session_maker() as s, s.begin():
             await s.execute(text("ALTER TABLE inbox_offline RENAME TO inbox"))
     await eventually(lambda: _len_is(seen, 1))
     assert seen == [1]
     assert await queue_size(rabbit.url, f"{service}.dlq") == 0
+
+
+ORDER_CREATED = {
+    "lines": [],
+    "total_cents": 100,
+}
+
+
+async def test_registered_event_without_handler_is_ignored_in_order(
+    session_maker: SM, rabbit: Rabbit, service: str, start: Runner
+) -> None:
+    """Whole-stream subscription: order.created has no handler but advances the position."""
+    confirmed: list[int] = []
+
+    async def on_confirmed(session: AsyncSession, env: EventEnvelope[Any]) -> None:
+        confirmed.append(env.aggregate_seq)
+
+    await start(service, {"order.confirmed.v1": on_confirmed})
+    agg = uuid.uuid4()
+    created = envelope(
+        agg,
+        1,
+        event_type="order.created",
+        payload={"order_id": str(agg), "user_id": str(uuid.uuid4()), **ORDER_CREATED},
+    )
+    conf = envelope(
+        agg,
+        2,
+        event_type="order.confirmed",
+        payload={
+            "order_id": str(agg),
+            "user_id": str(uuid.uuid4()),
+            "total_cents": 100,
+            "reservation_id": str(uuid.uuid4()),
+            "payment_id": str(uuid.uuid4()),
+        },
+    )
+    await publish(rabbit.url, created, routing_key="order.created.v1")
+    await publish(rabbit.url, conf, routing_key="order.confirmed.v1")
+    await eventually(lambda: _len_is(confirmed, 1))
+    assert confirmed == [2]
+    assert (
+        await scalar(
+            session_maker,
+            "SELECT last_seq FROM consumer_position WHERE producer='orders' AND aggregate_id=:a",
+            a=agg,
+        )
+        == 2
+    )
+    statuses = await scalar(
+        session_maker,
+        "SELECT array_agg(status ORDER BY aggregate_seq) FROM inbox WHERE aggregate_id=:a",
+        a=agg,
+    )
+    assert statuses == ["processed", "processed"]  # confirmed was never parked
+    assert await queue_size(rabbit.url, f"{service}.dlq") == 0
+
+
+async def test_failed_parked_event_retried_alone_current_stays_committed(
+    session_maker: SM, rabbit: Rabbit, service: str, start: Runner
+) -> None:
+    calls: list[int] = []
+    failed_once = False
+
+    async def handler(session: AsyncSession, env: EventEnvelope[Any]) -> None:
+        nonlocal failed_once
+        calls.append(env.aggregate_seq)
+        if env.aggregate_seq == 2 and not failed_once:
+            failed_once = True
+            raise RuntimeError("seq 2 fails once")
+
+    await start(service, {KEY: handler})
+    agg = uuid.uuid4()
+    later = envelope(agg, 2)
+    await publish(rabbit.url, later)
+    await eventually(
+        lambda: _count_is(
+            session_maker,
+            "SELECT count(*) FROM inbox WHERE status='parked' AND aggregate_id=:a",
+            1,
+            a=agg,
+        )
+    )
+    await publish(rabbit.url, envelope(agg, 1))
+    await eventually(lambda: _len_is(calls, 3))
+    await asyncio.sleep(0.3)
+    assert calls == [1, 2, 2]  # seq 1 ran exactly once: its commit was not undone
+    assert (
+        await scalar(
+            session_maker,
+            "SELECT last_seq FROM consumer_position WHERE producer='orders' AND aggregate_id=:a",
+            a=agg,
+        )
+        == 2
+    )
+    assert (
+        await scalar(
+            session_maker,
+            "SELECT count(*) FROM inbox WHERE aggregate_id=:a AND status='processed'",
+            a=agg,
+        )
+        == 2
+    )
+    assert await queue_size(rabbit.url, f"{service}.dlq") == 0
+
+
+async def test_prune_inbox_keeps_position_and_stale_detection(
+    session_maker: SM, rabbit: Rabbit, service: str, start: Runner
+) -> None:
+    seen, handler = recorder()
+    consumer = await start(service, {KEY: handler})
+    agg = uuid.uuid4()
+    first = envelope(agg, 1)
+    await publish(rabbit.url, first)
+    await publish(rabbit.url, envelope(agg, 3))  # parked
+    await eventually(
+        lambda: _count_is(
+            session_maker, "SELECT count(*) FROM inbox WHERE aggregate_id=:a", 2, a=agg
+        )
+    )
+    async with session_maker() as s, s.begin():
+        await s.execute(
+            text("UPDATE inbox SET received_at = now() - interval '8 days' WHERE aggregate_id=:a"),
+            {"a": agg},
+        )
+    assert await consumer.prune_inbox(older_than=timedelta(days=7)) == 1
+    rows = await scalar(
+        session_maker,
+        "SELECT array_agg(status) FROM inbox WHERE aggregate_id=:a",
+        a=agg,
+    )
+    assert rows == ["parked"]  # parked rows are the gap sweeper's business
+    assert (
+        await scalar(
+            session_maker,
+            "SELECT last_seq FROM consumer_position WHERE producer='orders' AND aggregate_id=:a",
+            a=agg,
+        )
+        == 1
+    )
+    # A redelivery of the pruned message is no longer deduplicated by the inbox, but the
+    # kept position still classifies it as stale: the handler does not run again.
+    await publish(rabbit.url, first)
+    await eventually(
+        lambda: _count_is(
+            session_maker,
+            "SELECT count(*) FROM inbox WHERE aggregate_id=:a AND status='processed'",
+            1,
+            a=agg,
+        )
+    )
+    await asyncio.sleep(0.2)
+    assert seen == [1]

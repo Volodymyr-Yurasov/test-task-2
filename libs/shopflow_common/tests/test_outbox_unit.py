@@ -27,3 +27,8 @@ def test_outbox_tables_bind_to_caller_metadata_once() -> None:
     assert set(md.tables) == {"outbox", "outbox_aggregate_seq"}
     cols = set(t1.outbox.c.keys())
     assert {"message_id", "sink", "failed", "published_at", "headers"} <= cols
+
+
+def test_seq_counter_keyed_by_aggregate_and_sink() -> None:
+    seq = outbox_tables(MetaData()).aggregate_seq
+    assert [c.name for c in seq.primary_key.columns] == ["aggregate_id", "sink"]

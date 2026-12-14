@@ -78,6 +78,9 @@ def outbox_tables(metadata: MetaData) -> OutboxTables:
         AGGREGATE_SEQ_TABLE,
         metadata,
         Column("aggregate_id", PG_UUID(as_uuid=True), primary_key=True),
+        # One gap-free counter per (aggregate, sink): webhook rows never leave holes in
+        # the AMQP stream that consumers order by.
+        Column("sink", Text, primary_key=True, server_default="amqp"),
         Column("last_seq", Integer, nullable=False),
     )
     return OutboxTables(outbox, seq)

@@ -24,7 +24,7 @@ class Rabbit:
 
 
 RETRY_EXCHANGE = "shopflow.retry"
-RETRY_LEVELS = 5
+RETRY_LEVELS = 4
 
 
 async def declare_consumer_topology(

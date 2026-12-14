@@ -71,16 +71,20 @@ def token() -> str:
 
 
 # Consumer topology, pre-declared at broker start. Services only declare passively.
-# One entry per CONSUMING service: the routing keys bound to its `<svc>.events` queue.
+# One entry per CONSUMING service: the patterns bound to its `<svc>.events` queue.
+# A consumer subscribes to a producer's WHOLE stream (wildcard): per-aggregate ordering
+# counts every event the producer emits, so a partial subscription would leave gaps.
+# Events without a handler are ignored in order by the consumer.
 # Extend this mapping when a service starts consuming; every consumer also gets its
 # retry queues and DLQ below.
 CONSUMER_BINDINGS: dict[str, list[str]] = {
-    "orders": ["reservation.expired.v1"],
-    "notifications": ["order.confirmed.v1", "order.cancelled.v1", "payment.refunded.v1"],
+    "orders": ["reservation.#"],
+    "notifications": ["order.#", "payment.#"],
 }
-# Retry backoff 1, 2, 4, 8, 16 s: `<svc>.retry.<n>` holds a message for RETRY_TTLS_MS[n-1]
-# and then dead-letters it via shopflow.retry back to `<svc>.events` only.
-RETRY_TTLS_MS = [1000 * 2 ** (n - 1) for n in range(1, 6)]
+# "DLQ after 5 failed attempts": 4 retries with backoff 1, 2, 4, 8 s. `<svc>.retry.<n>`
+# holds a message for RETRY_TTLS_MS[n-1] and then dead-letters it via shopflow.retry back
+# to `<svc>.events` only; the 5th failure goes to `<svc>.dlq`.
+RETRY_TTLS_MS = [1000 * 2 ** (n - 1) for n in range(1, 5)]
 
 
 def _queue(name: str, arguments: dict[str, object]) -> dict[str, object]:

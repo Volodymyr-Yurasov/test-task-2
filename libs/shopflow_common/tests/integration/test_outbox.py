@@ -126,6 +126,24 @@ async def test_add_event_assigns_gapless_seq_per_aggregate(session_maker: SM) ->
     assert seqs[b] == [1, 2, 3, 4]
 
 
+async def test_seq_counter_is_per_sink(session_maker: SM) -> None:
+    """Webhook-sink rows must not leave gaps in the AMQP stream of the same aggregate."""
+    agg = uuid.uuid4()
+    for sink in ("amqp", "webhook", "amqp", "webhook", "amqp"):
+        await _add(session_maker, agg, sink=sink)
+    async with session_maker() as s:
+        rows = (
+            await s.execute(
+                text(
+                    "SELECT sink, array_agg(aggregate_seq ORDER BY id) FROM outbox "
+                    "WHERE aggregate_id = :a GROUP BY sink"
+                ),
+                {"a": agg},
+            )
+        ).all()
+    assert dict(rows) == {"amqp": [1, 2, 3], "webhook": [1, 2]}
+
+
 async def test_traceparent_stored_in_headers(session_maker: SM) -> None:
     tracer = TracerProvider().get_tracer("test")
     with tracer.start_as_current_span("op") as span:

@@ -15,8 +15,9 @@ from shopflow_common.events import registry
 from shopflow_common.events.envelope import EventEnvelope
 
 _NEXT_SEQ = text(
-    "INSERT INTO outbox_aggregate_seq (aggregate_id, last_seq) VALUES (:aggregate_id, 1) "
-    "ON CONFLICT (aggregate_id) DO UPDATE "
+    "INSERT INTO outbox_aggregate_seq (aggregate_id, sink, last_seq) "
+    "VALUES (:aggregate_id, :sink, 1) "
+    "ON CONFLICT (aggregate_id, sink) DO UPDATE "
     "SET last_seq = outbox_aggregate_seq.last_seq + 1 RETURNING last_seq"
 )
 
@@ -46,14 +47,16 @@ async def add_event(
 ) -> EventEnvelope[Any]:
     """Append an event to the outbox in the caller's transaction (never commits).
 
-    The per-aggregate counter is bumped with an atomic upsert; its row lock is held until
+    The per-(aggregate, sink) counter is bumped with an atomic upsert; its row lock is held until
     the caller's transaction ends, which keeps `aggregate_seq` gap-free per aggregate.
     `producer` defaults to `BaseServiceSettings().service_name` (env SERVICE_NAME).
     """
     model = registry.EVENTS.get((event_type, version))
     if model is None:
         raise registry.UnknownEventError(f"unknown event type/version: {event_type!r} v{version}")
-    seq = (await session.execute(_NEXT_SEQ, {"aggregate_id": aggregate_id})).scalar_one()
+    seq = (
+        await session.execute(_NEXT_SEQ, {"aggregate_id": aggregate_id, "sink": sink})
+    ).scalar_one()
     envelope = EventEnvelope[model](  # type: ignore[valid-type]
         type=event_type,
         version=version,
