@@ -14,8 +14,9 @@ from shopflow_common.events.envelope import EventEnvelope
 from shopflow_common.events.orders import OrderCancelledV1, OrderConfirmedV1, OrderCreatedV1
 from shopflow_common.events.payments import PaymentRefundedV1
 from shopflow_common.messaging.consumer import Handler
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session, SessionTransaction
 
 from notifications import templates
 
@@ -31,6 +32,44 @@ _INSERT_OWNER = text(
     "ON CONFLICT (order_id) DO NOTHING"
 )
 _OWNER = text("SELECT user_id FROM order_owners WHERE order_id = :order_id")
+
+
+_PENDING = "notifications_pending_logs"
+
+
+def _queue_log(session: AsyncSession, **fields: Any) -> None:
+    """Defer a `notification_sent` line until the transaction really commits."""
+    sync = session.sync_session
+    tx = sync.get_nested_transaction() or sync.get_transaction()
+    sync.info.setdefault(_PENDING, []).append((tx, fields))
+
+
+@event.listens_for(Session, "after_commit")
+def _emit_after_commit(session: Session) -> None:
+    if session.in_nested_transaction():
+        return  # a SAVEPOINT release also fires after_commit; wait for the real COMMIT
+    for _tx, fields in session.info.pop(_PENDING, []):
+        log.info("notification_sent", **fields)
+
+
+@event.listens_for(Session, "after_soft_rollback")
+def _discard_on_rollback(session: Session, previous: SessionTransaction) -> None:
+    pending = session.info.get(_PENDING)
+    if not pending:
+        return
+    if previous.parent is None:  # outermost rollback: everything goes
+        session.info.pop(_PENDING, None)
+        return
+
+    # SAVEPOINT rollback: drop entries queued inside it (or inside nested children of it).
+    def inside(tx: SessionTransaction | None) -> bool:
+        while tx is not None:
+            if tx is previous:
+                return True
+            tx = tx.parent
+        return False
+
+    session.info[_PENDING] = [e for e in pending if not inside(e[0])]
 
 
 class UnknownOrderOwner(Exception):
@@ -63,8 +102,8 @@ async def _notify(
         log.info("notification_duplicate", message_id=str(envelope.message_id))
         return
     ctx = trace.get_current_span().get_span_context()
-    log.info(
-        "notification_sent",
+    _queue_log(
+        session,
         user_id=str(user_id),
         template=template,
         order_id=str(order_id),

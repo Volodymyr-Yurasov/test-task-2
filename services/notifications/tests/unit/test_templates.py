@@ -16,11 +16,10 @@ def test_order_confirmed_template() -> None:
     )
 
 
-def test_order_cancelled_template_includes_reason() -> None:
-    text = templates.order_cancelled(OID, "payment declined")
-    assert (
-        text
-        == f"Your order {OID} was cancelled. Reason: payment declined. You have not been charged."
+def test_order_cancelled_template_maps_reason_code() -> None:
+    text = templates.order_cancelled(OID, "payment_declined")
+    assert text == (
+        f"Your order {OID} was cancelled. Your payment was declined. You have not been charged."
     )
 
 

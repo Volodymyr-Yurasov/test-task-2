@@ -1,6 +1,8 @@
 import json
 import uuid
 from typing import Any
+from unittest import mock
+from unittest.mock import AsyncMock
 
 import pytest
 import structlog
@@ -12,7 +14,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace import SpanKind
 from shopflow_common.events import registry
 from shopflow_common.events.envelope import EventEnvelope
-from shopflow_common.messaging.consumer import EventConsumer, HandlerError
+from shopflow_common.messaging.consumer import EventConsumer
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -125,20 +127,21 @@ async def test_duplicate_past_the_inbox_is_deduped_by_message_id(sessions: SM) -
 
 
 async def test_trace_continues_from_message_headers(sessions: SM) -> None:
-    provider = trace.get_tracer_provider()
-    if not isinstance(provider, TracerProvider):
-        provider = TracerProvider()
-        trace.set_tracer_provider(provider)
-        provider = trace.get_tracer_provider()
-    assert isinstance(provider, TracerProvider)
+    # A local provider (not the global one) so no span processor leaks into other tests;
+    # the consumer picks its tracer from the global provider, so install ours only for
+    # the duration of this test via the tracer lookup.
     exporter = InMemorySpanExporter()
+    provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     with provider.get_tracer("producer").start_as_current_span("produce") as span:
         producer_ctx = span.get_span_context()
         carrier: dict[str, str] = {}
         propagate.inject(carrier)
     env = confirmed(uuid.uuid4(), uuid.uuid4())
-    with structlog.testing.capture_logs() as logs:
+    with (
+        mock.patch.object(trace, "get_tracer", provider.get_tracer),
+        structlog.testing.capture_logs() as logs,
+    ):
         await deliver(consumer(sessions), env, carrier)
     spans = [
         s
@@ -149,6 +152,9 @@ async def test_trace_continues_from_message_headers(sessions: SM) -> None:
     assert spans[0].kind is SpanKind.CONSUMER
     assert spans[0].context is not None
     assert spans[0].context.trace_id == producer_ctx.trace_id
+    assert spans[0].parent is not None
+    assert spans[0].parent.span_id == producer_ctx.span_id
+    assert spans[0].parent.is_remote
     sent = next(e for e in logs if e["event"] == "notification_sent")
     assert sent["trace_id"] == format(producer_ctx.trace_id, "032x")
 
@@ -167,13 +173,15 @@ async def test_order_cancelled_rendering(sessions: SM) -> None:
     oid, uid = uuid.uuid4(), uuid.uuid4()
     env = event(
         "order.cancelled",
-        {"order_id": str(oid), "user_id": str(uid), "reason": "out of stock"},
+        {"order_id": str(oid), "user_id": str(uid), "reason": "insufficient_stock"},
         order_id=oid,
     )
     await run_handler(sessions, env)
     [(template, rendered)] = await rows(sessions, "SELECT template, rendered FROM notifications")
     assert template == "order_cancelled"
-    assert "out of stock" in rendered and str(oid) in rendered
+    assert "Some items are out of stock." in rendered and str(oid) in rendered
+    assert "You have not been charged." in rendered
+    assert "insufficient_stock" not in rendered
 
 
 async def test_payment_refunded_rendering_uses_recorded_owner(sessions: SM) -> None:
@@ -229,12 +237,6 @@ async def test_payment_refunded_unknown_owner_raises_retryable(sessions: SM) -> 
     )
     with pytest.raises(UnknownOrderOwner):
         await run_handler(sessions, env)
-    # Through the consumer the same failure is a counted handler failure (retry path).
-    c = consumer(sessions)
-    with pytest.raises(HandlerError) as ei:
-        await c._apply(env, c._handlers["payment.refunded.v1"], RAW[str(env.message_id)], {})
-    assert isinstance(ei.value.cause, UnknownOrderOwner)
-    assert await rows(sessions, "SELECT 1 FROM inbox") == []  # rolled back: replay possible
 
 
 async def test_other_payment_event_types_are_ignored(sessions: SM) -> None:
@@ -257,3 +259,129 @@ async def test_other_payment_event_types_are_ignored(sessions: SM) -> None:
     assert await rows(sessions, "SELECT 1 FROM notifications") == []
     assert await rows(sessions, "SELECT 1 FROM order_owners") == []
     assert await rows(sessions, "SELECT status FROM inbox") == [("processed",)]
+
+
+@pytest.mark.parametrize(
+    ("code", "text_", "not_charged"),
+    [
+        ("insufficient_stock", "Some items are out of stock.", True),
+        ("payment_declined", "Your payment was declined.", True),
+        ("reservation_expired", "Your order took too long to complete.", False),
+        ("payment_timeout", "We could not confirm your payment in time.", False),
+        ("capture_failed", "Something went wrong on our side.", False),
+        ("internal_error", "Something went wrong on our side.", False),
+        ("some_future_code", "Something went wrong on our side.", False),
+    ],
+)
+def test_cancel_reason_codes_are_mapped(code: str, text_: str, not_charged: bool) -> None:
+    from notifications import templates
+
+    out = templates.order_cancelled("O-1", code)
+    assert text_ in out
+    assert code not in out
+    assert ("You have not been charged." in out) is not_charged
+    assert ("Any amount charged will be refunded." in out) is (not not_charged)
+
+
+# ---- I1: notification_sent only after a real commit -------------------------------------
+
+
+def sent_count(logs: list[dict[str, Any]]) -> int:
+    return [e["event"] for e in logs].count("notification_sent")
+
+
+async def test_no_sent_log_when_position_update_fails(sessions: SM) -> None:
+    env = confirmed(uuid.uuid4(), uuid.uuid4())
+    c = consumer(sessions)
+    c._publisher.publish = AsyncMock()  # type: ignore[method-assign]
+    c._publisher.refresh_dlq_gauge = AsyncMock()  # type: ignore[method-assign]
+    with (
+        structlog.testing.capture_logs() as logs,
+        mock.patch("shopflow_common.messaging.consumer._SET_POSITION", text("SELECT 1/0")),
+    ):
+        await deliver(c, env)  # row inserted, then the position update blows up
+    assert sent_count(logs) == 0
+    assert await rows(sessions, "SELECT 1 FROM notifications") == []
+    # redelivery after the fault is cleared: exactly one row, exactly one log
+    with structlog.testing.capture_logs() as logs:
+        await deliver(c, env)
+    assert sent_count(logs) == 1
+    assert len(await rows(sessions, "SELECT 1 FROM notifications")) == 1
+
+
+async def test_no_sent_log_when_commit_fails(sessions: SM, engine: Any) -> None:
+    env = confirmed(uuid.uuid4(), uuid.uuid4())
+    with structlog.testing.capture_logs() as logs:
+        with pytest.raises(RuntimeError):
+            async with sessions() as s, s.begin():
+                await handlers()["order.confirmed.v1"](s, env)
+                # the notification is queued but the transaction dies before COMMIT
+                raise RuntimeError("crash before commit")
+    assert sent_count(logs) == 0
+    assert await rows(sessions, "SELECT 1 FROM notifications") == []
+
+
+async def test_savepoint_rollback_discards_queued_log(sessions: SM) -> None:
+    kept, dropped = confirmed(uuid.uuid4(), uuid.uuid4()), confirmed(uuid.uuid4(), uuid.uuid4())
+    with structlog.testing.capture_logs() as logs:
+        async with sessions() as s, s.begin():
+            await handlers()["order.confirmed.v1"](s, kept)
+            with pytest.raises(RuntimeError):
+                async with s.begin_nested():
+                    await handlers()["order.confirmed.v1"](s, dropped)
+                    raise RuntimeError("savepoint fails")
+    assert sent_count(logs) == 1
+    assert len(await rows(sessions, "SELECT 1 FROM notifications")) == 1
+
+
+# ---- I4: retry / DLQ through the consumer, and replay ------------------------------------
+
+
+def refund(oid: uuid.UUID) -> EventEnvelope[Any]:
+    return event(
+        "payment.refunded",
+        {"payment_id": str(uuid.uuid4()), "order_id": str(oid), "amount_cents": 5},
+        order_id=oid,
+        producer="payments",
+    )
+
+
+@pytest.mark.parametrize(
+    ("retry_count", "target"), [(0, "notifications.retry.1"), (4, "notifications.dlq")]
+)
+async def test_unknown_owner_retries_then_dead_letters(
+    sessions: SM, retry_count: int, target: str
+) -> None:
+    env = refund(uuid.uuid4())
+    c = consumer(sessions)
+    publish = AsyncMock()
+    c._publisher.publish = publish  # type: ignore[method-assign]
+    c._publisher.refresh_dlq_gauge = AsyncMock()  # type: ignore[method-assign]
+    msg = await deliver(c, env, {"x-retry-count": retry_count})
+    assert msg.acked == 1
+    assert publish.await_count == 1
+    assert publish.await_args.args[0] == target
+    assert await rows(sessions, "SELECT 1 FROM notifications") == []
+    assert await rows(sessions, "SELECT 1 FROM inbox") == []  # rolled back, replayable
+
+
+async def test_refund_replay_after_order_created_succeeds(sessions: SM) -> None:
+    oid, uid = uuid.uuid4(), uuid.uuid4()
+    env = refund(oid)
+    c = consumer(sessions)
+    c._publisher.publish = AsyncMock()  # type: ignore[method-assign]
+    await deliver(c, env)  # fails: owner unknown -> retry
+    await deliver(
+        c,
+        event(
+            "order.created",
+            {"order_id": str(oid), "user_id": str(uid), "lines": [], "total_cents": 5},
+            order_id=oid,
+        ),
+    )
+    with structlog.testing.capture_logs() as logs:
+        await deliver(c, env)  # the retried / replayed delivery
+    assert sent_count(logs) == 1
+    assert await rows(sessions, "SELECT user_id, template FROM notifications") == [
+        (uid, "payment_refunded")
+    ]
