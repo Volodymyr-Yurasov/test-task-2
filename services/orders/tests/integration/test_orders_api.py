@@ -171,9 +171,10 @@ async def test_callback_timestamp_skew_401(
 ) -> None:
     order_id = await _awaiting_order(client, tokens, runner)
     body = callback_body(order_id, "authorized")
-    old = await send_callback(client, tokens, body, ts=int(time.time()) - 301)
+    # 330 s margin: int() truncation (up to 1 s) plus elapsed time before the check.
+    old = await send_callback(client, tokens, body, ts=int(time.time()) - 330)
     assert old.status_code == 401
-    future = await send_callback(client, tokens, body, ts=int(time.time()) + 301)
+    future = await send_callback(client, tokens, body, ts=int(time.time()) + 330)
     assert future.status_code == 401
     ok = await send_callback(client, tokens, body, ts=int(time.time()) - 290)
     assert ok.status_code == 200
