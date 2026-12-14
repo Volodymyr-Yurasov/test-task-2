@@ -45,8 +45,10 @@ def write(name: str, content: str | bytes, force: bool) -> bool:
         return False
     data = content.encode() if isinstance(content, str) else content
     path.write_bytes(data)
-    # World-readable on purpose: files are bind-mounted into containers running as
-    # non-root users with differing uids. infra/secrets/ is gitignored, dev-only.
+    # 0644 is acceptable ONLY because the parent dir infra/secrets/ is 0700 (see main()),
+    # which blocks other host users. Compose file-based secrets are plain bind mounts
+    # (uid/gid/mode are ignored outside swarm) and containers run as differing non-root
+    # uids, so files must be readable; the Docker daemon runs as root and can traverse 0700.
     path.chmod(0o644)
     return True
 
@@ -152,7 +154,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--force", action="store_true", help="regenerate existing secrets")
     force = ap.parse_args().force
-    SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    SECRETS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    SECRETS_DIR.chmod(0o700)  # also tightens a pre-existing dir
     created: list[str] = []
 
     def put(name: str, content: str | bytes) -> None:
