@@ -1,0 +1,249 @@
+import asyncio
+import uuid
+from collections.abc import AsyncIterator
+
+import aio_pika
+import pytest
+import pytest_asyncio
+from opentelemetry.sdk.trace import TracerProvider
+from rabbit_support import EXCHANGE, Rabbit
+from shopflow_common import metrics
+from shopflow_common.events.orders import OrderCancelledV1
+from shopflow_common.outbox import (
+    AmqpSink,
+    OutboxRelay,
+    OutboxRow,
+    PermanentDeliveryError,
+    add_event,
+)
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+pytestmark = pytest.mark.integration
+
+SM = async_sessionmaker[AsyncSession]
+
+
+def _payload() -> OrderCancelledV1:
+    return OrderCancelledV1(order_id=uuid.uuid4(), user_id=uuid.uuid4(), reason="test")
+
+
+async def _add(sm: SM, agg: uuid.UUID | None = None, **kw: object) -> uuid.UUID:
+    async with sm() as s, s.begin():
+        env = await add_event(
+            s,
+            "order.cancelled",
+            1,
+            agg or uuid.uuid4(),
+            _payload(),
+            producer="orders",
+            **kw,  # type: ignore[arg-type]
+        )
+    return env.message_id
+
+
+@pytest_asyncio.fixture
+async def queue(rabbit: Rabbit) -> AsyncIterator[aio_pika.abc.AbstractQueue]:
+    conn = await aio_pika.connect(rabbit.url)
+    ch = await conn.channel()
+    ex = await ch.declare_exchange(EXCHANGE, aio_pika.ExchangeType.TOPIC, durable=True)
+    q = await ch.declare_queue(f"t-{uuid.uuid4().hex}", durable=True)
+    await q.bind(ex, routing_key="#")
+    yield q
+    await conn.close()
+
+
+async def _drain(q: aio_pika.abc.AbstractQueue, expect: int, wait: float = 15) -> list[str]:
+    got: list[str] = []
+    deadline = asyncio.get_event_loop().time() + wait
+    while len(got) < expect and asyncio.get_event_loop().time() < deadline:
+        m = await q.get(fail=False, no_ack=True)
+        if m is None:
+            await asyncio.sleep(0.1)
+            continue
+        got.append(str(m.message_id))
+    return got
+
+
+def _relay(sm: SM, rabbit: Rabbit, service: str = "orders") -> OutboxRelay:
+    return OutboxRelay(
+        {"amqp": AmqpSink(rabbit.url, timeout=2)}, sm, service=service, poll_interval=0.05
+    )
+
+
+async def test_rolled_back_tx_publishes_nothing(
+    session_maker: SM, rabbit: Rabbit, queue: aio_pika.abc.AbstractQueue
+) -> None:
+    async with session_maker() as s:
+        await add_event(s, "order.cancelled", 1, uuid.uuid4(), _payload(), producer="orders")
+        await s.rollback()
+    relay = _relay(session_maker, rabbit)
+    try:
+        assert await relay.run_once() == 0
+    finally:
+        await relay.close()
+    assert await _drain(queue, 1, wait=1) == []
+    async with session_maker() as s:
+        assert (await s.execute(text("SELECT count(*) FROM outbox"))).scalar_one() == 0
+        assert (
+            await s.execute(text("SELECT count(*) FROM outbox_aggregate_seq"))
+        ).scalar_one() == 0
+
+
+async def test_events_published_in_insert_order(
+    session_maker: SM, rabbit: Rabbit, queue: aio_pika.abc.AbstractQueue
+) -> None:
+    ids = [str(await _add(session_maker)) for _ in range(25)]
+    relay = _relay(session_maker, rabbit)
+    try:
+        assert await relay.run_once() == 25
+    finally:
+        await relay.close()
+    assert await _drain(queue, 25) == ids
+    async with session_maker() as s:
+        assert (
+            await s.execute(text("SELECT count(*) FROM outbox WHERE published_at IS NULL"))
+        ).scalar_one() == 0
+    assert metrics.OUTBOX_BACKLOG.labels(service="orders")._value.get() == 25  # backlog before send
+
+
+async def test_add_event_assigns_gapless_seq_per_aggregate(session_maker: SM) -> None:
+    a, b = uuid.uuid4(), uuid.uuid4()
+    for agg in (a, b, a, a, b, a, b, b):
+        await _add(session_maker, agg)
+    async with session_maker() as s:
+        rows = (
+            await s.execute(
+                text(
+                    "SELECT aggregate_id, array_agg(aggregate_seq ORDER BY id) "
+                    "FROM outbox GROUP BY aggregate_id"
+                )
+            )
+        ).all()
+    seqs = {r[0]: r[1] for r in rows}
+    assert seqs[a] == [1, 2, 3, 4]
+    assert seqs[b] == [1, 2, 3, 4]
+
+
+async def test_traceparent_stored_in_headers(session_maker: SM) -> None:
+    tracer = TracerProvider().get_tracer("test")
+    with tracer.start_as_current_span("op") as span:
+        await _add(session_maker)
+        trace_id = format(span.get_span_context().trace_id, "032x")
+    async with session_maker() as s:
+        headers = (await s.execute(text("SELECT headers FROM outbox"))).scalar_one()
+    assert headers["traceparent"].split("-")[1] == trace_id
+
+
+async def test_only_one_relay_leader(session_maker: SM, rabbit: Rabbit) -> None:
+    await _add(session_maker)
+    r1, r2 = _relay(session_maker, rabbit), _relay(session_maker, rabbit)
+    other = _relay(session_maker, rabbit, service="payments")
+    try:
+        assert await r1.run_once() == 1
+        await _add(session_maker)
+        assert await r2.run_once() == 0  # r1 holds the lock
+        assert r1.is_leader and not r2.is_leader
+        assert await other.run_once() == 1  # different service key, own lock
+        await r1.close()  # leader goes away -> follower takes over
+        assert await r2.run_once() == 0  # other already published the remaining row
+        await _add(session_maker)
+        assert await r2.run_once() == 1
+        assert r2.is_leader
+    finally:
+        for r in (r1, r2, other):
+            await r.close()
+
+
+async def test_leadership_reacquired_after_connection_drop(
+    session_maker: SM, rabbit: Rabbit
+) -> None:
+    r1, r2 = _relay(session_maker, rabbit), _relay(session_maker, rabbit)
+    try:
+        await _add(session_maker)
+        assert await r1.run_once() == 1
+        async with session_maker() as s:  # kill the leader's dedicated backend
+            await s.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_locks "
+                    "WHERE locktype='advisory' AND granted"
+                )
+            )
+        await _add(session_maker)
+        assert await r2.run_once() == 1  # lock freed, follower leads
+        assert not r1.is_leader or await r1.run_once() == 0
+    finally:
+        for r in (r1, r2):
+            await r.close()
+
+
+async def test_relay_resumes_after_broker_restart(
+    session_maker: SM, rabbit: Rabbit, queue: aio_pika.abc.AbstractQueue
+) -> None:
+    ids = {str(await _add(session_maker)) for _ in range(3)}
+    relay = _relay(session_maker, rabbit)
+    try:
+        assert await relay.run_once() == 3
+        wrapped = rabbit.container.get_wrapped_container()
+        wrapped.stop()
+        ids |= {str(await _add(session_maker)) for _ in range(10)}
+        assert await relay.run_once() == 0  # broker down: raises inside, nothing marked
+        wrapped.start()
+        task = asyncio.create_task(relay.run())
+        try:
+            async with session_maker() as s:
+                for _ in range(300):
+                    n = (
+                        await s.execute(
+                            text("SELECT count(*) FROM outbox WHERE published_at IS NULL")
+                        )
+                    ).scalar_one()
+                    await s.rollback()
+                    if n == 0:
+                        break
+                    await asyncio.sleep(0.2)
+            assert n == 0
+        finally:
+            task.cancel()
+    finally:
+        await relay.close()
+    # queue is durable and messages persistent -> they survive the broker restart
+    conn = await aio_pika.connect(rabbit.url)
+    try:
+        ch = await conn.channel()
+        q = await ch.get_queue(queue.name)
+        got = set(await _drain(q, 13, wait=10))
+    finally:
+        await conn.close()
+    assert ids <= got
+
+
+class _Stub:
+    def __init__(self, permanent_for: int | None) -> None:
+        self.permanent_for = permanent_for
+        self.sent: list[int] = []
+
+    async def send(self, row: OutboxRow) -> None:
+        if row.id == self.permanent_for:
+            raise PermanentDeliveryError("nope")
+        self.sent.append(row.id)
+
+
+async def test_permanent_failure_marks_failed_and_continues(session_maker: SM) -> None:
+    for _ in range(3):
+        await _add(session_maker)
+    async with session_maker() as s:
+        ids = [r[0] for r in (await s.execute(text("SELECT id FROM outbox ORDER BY id"))).all()]
+    stub = _Stub(permanent_for=ids[1])
+    relay = OutboxRelay({"amqp": stub}, session_maker, service="orders")
+    try:
+        assert await relay.run_once() == 3
+    finally:
+        await relay.close()
+    assert stub.sent == [ids[0], ids[2]]
+    async with session_maker() as s:
+        rows = (
+            await s.execute(text("SELECT id, failed, published_at FROM outbox ORDER BY id"))
+        ).all()
+    assert [r[1] for r in rows] == [False, True, False]
+    assert all(r[2] is not None for r in rows)

@@ -1,0 +1,155 @@
+"""Outbox relay: leader-elected, strictly ordered, at-least-once delivery."""
+
+import asyncio
+import hashlib
+from typing import Any
+
+import structlog
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
+
+from shopflow_common import metrics
+from shopflow_common.outbox.models import OutboxRow
+from shopflow_common.outbox.sinks import PermanentDeliveryError, Sink
+
+log = structlog.get_logger()
+
+MAX_BACKOFF = 5.0
+
+_SELECT = text(
+    "SELECT id, message_id, aggregate_id, aggregate_seq, routing_key, body, headers, sink, "
+    "created_at FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT :limit"
+)
+_MARK = text("UPDATE outbox SET published_at = now(), failed = :failed WHERE id = :id")
+_BACKLOG = text("SELECT count(*) FROM outbox WHERE published_at IS NULL")
+
+
+def lock_key(service: str) -> int:
+    """Stable signed 64-bit advisory lock key for a service name."""
+    return int.from_bytes(hashlib.sha256(service.encode()).digest()[:8], "big", signed=True)
+
+
+def backoff_delay(failures: int, base: float = 0.2) -> float:
+    """Exponential backoff for the n-th consecutive failure, capped at MAX_BACKOFF."""
+    if failures <= 0:
+        return 0.0
+    return float(min(MAX_BACKOFF, base * 2 ** (failures - 1)))
+
+
+class OutboxRelay:
+    def __init__(
+        self,
+        sinks: dict[str, Sink],
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        service: str,
+        batch: int = 100,
+        poll_interval: float = 0.2,
+    ) -> None:
+        self._sinks = sinks
+        self._sf = session_factory
+        self._service = service
+        self._batch = batch
+        self._poll = poll_interval
+        self._key = lock_key(service)
+        self._lock_conn: AsyncConnection | None = None
+        self._failures = 0
+
+    @property
+    def is_leader(self) -> bool:
+        return self._lock_conn is not None
+
+    async def _engine(self) -> AsyncEngine:
+        bind: Any = self._sf.kw["bind"]
+        return bind  # type: ignore[no-any-return]
+
+    async def _ensure_leader(self) -> bool:
+        """Keep the dedicated lock connection alive, or (re)acquire leadership."""
+        if self._lock_conn is not None:
+            try:
+                await self._lock_conn.execute(text("SELECT 1"))
+                return True
+            except Exception:  # noqa: BLE001
+                log.warning("outbox_leadership_lost", service=self._service)
+                await self._drop_lock_conn()
+        conn = await (await self._engine()).connect()
+        try:
+            conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+            got = (
+                await conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": self._key})
+            ).scalar_one()
+        except Exception:
+            await conn.invalidate()
+            await conn.close()
+            raise
+        if not got:
+            await conn.close()
+            return False
+        self._lock_conn = conn
+        log.info("outbox_leadership_acquired", service=self._service)
+        return True
+
+    async def _drop_lock_conn(self) -> None:
+        conn, self._lock_conn = self._lock_conn, None
+        if conn is not None:
+            # Session-level lock: drop the DBAPI connection so the lock cannot leak via the pool.
+            try:
+                await conn.invalidate()
+                await conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def close(self) -> None:
+        conn = self._lock_conn
+        if conn is not None:
+            try:
+                await conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": self._key})
+            except Exception:  # noqa: BLE001
+                pass
+        await self._drop_lock_conn()
+
+    async def run_once(self) -> int:
+        """Publish one batch if leader. Returns the number of rows published."""
+        try:
+            if not await self._ensure_leader():
+                return 0
+        except Exception:  # noqa: BLE001
+            log.exception("outbox_leader_check_failed", service=self._service)
+            self._failures += 1
+            return 0
+        published = 0
+        async with self._sf() as session:
+            backlog = (await session.execute(_BACKLOG)).scalar_one()
+            metrics.OUTBOX_BACKLOG.labels(service=self._service).set(backlog)
+            rows = (await session.execute(_SELECT, {"limit": self._batch})).mappings().all()
+            await session.rollback()
+            for r in rows:
+                row = OutboxRow(**r)
+                try:
+                    sink = self._sinks[row.sink]
+                    await sink.send(row)
+                    failed = False
+                except PermanentDeliveryError:
+                    log.error("outbox_permanent_failure", id=row.id, sink=row.sink, exc_info=True)
+                    failed = True
+                except Exception:  # noqa: BLE001 - transient: stop batch, keep order
+                    self._failures += 1
+                    log.warning("outbox_send_failed", id=row.id, sink=row.sink, exc_info=True)
+                    break
+                await session.execute(_MARK, {"id": row.id, "failed": failed})
+                await session.commit()
+                self._failures = 0
+                published += 1
+        return published
+
+    async def run(self) -> None:
+        """Loop until cancelled."""
+        try:
+            while True:
+                n = await self.run_once()
+                if self._failures:
+                    await asyncio.sleep(backoff_delay(self._failures))
+                elif n == 0:
+                    await asyncio.sleep(self._poll)
+        finally:
+            await asyncio.shield(self.close())
