@@ -182,6 +182,26 @@ def _command(state: SagaState, step: Step, not_before: datetime | None = None) -
     )
 
 
+_NO_COMMAND_STEPS = frozenset({Step.AWAIT_AUTH, Step.AWAIT_CAPTURE, Step.DONE})
+LOCAL_STEPS = frozenset({Step.CONFIRM, Step.CANCEL})
+
+
+def command_for(state: SagaState) -> Command | None:
+    """The command for the step currently in flight (None while awaiting or when done).
+
+    The runner re-derives the command from the persisted state instead of trusting the
+    commands returned earlier by ``decide``; the key is the same, so a re-run after a crash is
+    an idempotent replay. ``not_before`` is not reconstructed (the runner stores it as
+    ``next_run_at``).
+    """
+    if state.step in _NO_COMMAND_STEPS or state.status in (
+        SagaStatus.COMPLETED,
+        SagaStatus.CANCELLED,
+    ):
+        return None
+    return _command(state, state.step)
+
+
 def start_saga(order_id: UUID, amount_cents: int, now: datetime) -> Decision:
     _check_now(now)
     state = SagaState(

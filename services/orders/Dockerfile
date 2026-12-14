@@ -1,0 +1,20 @@
+# Build from the repo root: docker build -f services/orders/Dockerfile .
+# (the image needs libs/shopflow_common from the uv workspace)
+FROM python:3.12-slim AS builder
+COPY --from=ghcr.io/astral-sh/uv:0.6.4 /uv /usr/local/bin/uv
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
+WORKDIR /src
+COPY pyproject.toml uv.lock ./
+COPY libs ./libs
+COPY services ./services
+RUN uv sync --frozen --no-dev --no-editable --package orders
+
+FROM python:3.12-slim AS runtime
+ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+COPY --from=builder /opt/venv /opt/venv
+WORKDIR /app
+COPY services/orders/alembic.ini ./alembic.ini
+COPY services/orders/alembic ./alembic
+USER 10001
+EXPOSE 8000
+CMD ["uvicorn", "orders.main:app", "--host", "0.0.0.0", "--port", "8000"]

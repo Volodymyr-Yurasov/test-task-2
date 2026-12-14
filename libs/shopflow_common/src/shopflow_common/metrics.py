@@ -5,6 +5,11 @@ from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, ge
 
 SAGA_TOTAL = Counter("saga_total", "Completed sagas by result", ["result"])
 SAGA_STEP_SECONDS = Histogram("saga_step_duration_seconds", "Saga step duration", ["step"])
+SAGA_COMPENSATION_SKIPPED = Counter(
+    "saga_compensation_skipped_total",
+    "Compensation steps skipped after a permanent refusal (e.g. a REFUND that could not run)",
+    ["step"],
+)
 OUTBOX_BACKLOG = Gauge("outbox_backlog", "Unpublished outbox rows", ["service"])
 OUTBOX_UNROUTABLE = Counter(
     "outbox_unroutable_total",
