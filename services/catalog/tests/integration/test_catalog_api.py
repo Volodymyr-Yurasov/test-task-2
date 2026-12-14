@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 from catalog.domain.reservations import expire_due
+from catalog.worker import sweep_pass
 from catalog_support import (
     CUSTOMER,
     action,
@@ -331,3 +332,56 @@ async def test_validation_422_cases(client, tokens, engine, case):
         assert r.json() == {"detail": "unknown_product", "product_ids": [str(ghost)]}
     assert await scalar(engine, "SELECT count(*) FROM reservations") == 0
     assert await scalar(engine, "SELECT count(*) FROM idempotency_keys") == 0
+
+
+async def test_sweeper_skips_poisoned_row_and_expires_others(client, tokens, engine, app):
+    world = await seed_world(
+        engine, {("bad", "kyiv"): 10, ("ok1", "kyiv"): 10, ("ok2", "kyiv"): 10}
+    )
+    ids = {}
+    for name in ("bad", "ok1", "ok2"):
+        body = reserve_body(lines=[(world.products[name], 3)])
+        ids[name] = (await reserve(client, tokens, body)).json()["reservation_id"]
+    await expire_now(engine)
+    async with engine.begin() as conn:  # corrupt: expiry would drive reserved below zero
+        await conn.execute(
+            text("UPDATE stock SET reserved = 0 WHERE product_id = :p"),
+            {"p": world.products["bad"]},
+        )
+    failed: set[uuid.UUID] = set()
+    assert await expire_due(app.state.sessions, 100, failed) == 2
+    assert failed == {uuid.UUID(ids["bad"])}
+    async with engine.connect() as conn:
+        rows = dict((await conn.execute(text("SELECT id::text, status FROM reservations"))).all())
+    assert rows[ids["bad"]] == "held"
+    assert rows[ids["ok1"]] == rows[ids["ok2"]] == "expired"
+    # the poisoned row is not retried within the same pass
+    assert await expire_due(app.state.sessions, 100, failed) == 0
+
+
+async def test_sweeper_poisoned_row_does_not_block_rows_behind_it(client, tokens, engine, app):
+    world = await seed_world(engine, {("bad", "kyiv"): 10, ("ok", "kyiv"): 10})
+    bad = (await reserve(client, tokens, reserve_body(lines=[(world.products["bad"], 3)]))).json()
+    ok = (await reserve(client, tokens, reserve_body(lines=[(world.products["ok"], 3)]))).json()
+    await expire_now(engine)
+    async with engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE stock SET reserved = 0 WHERE product_id = :p"),
+            {"p": world.products["bad"]},
+        )
+        # the poisoned reservation is the OLDEST, so it is first in every batch of 1
+        await conn.execute(
+            text(
+                "UPDATE reservations SET expires_at = expires_at - interval '1 hour' WHERE id = :i"
+            ),
+            {"i": uuid.UUID(bad["reservation_id"])},
+        )
+    assert await sweep_pass(app.state.sessions, 1) == 1
+    assert (
+        await scalar(
+            engine,
+            "SELECT status FROM reservations WHERE id = :i",
+            i=uuid.UUID(ok["reservation_id"]),
+        )
+        == "expired"
+    )

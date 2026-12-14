@@ -250,21 +250,48 @@ async def return_(session: AsyncSession, rid: UUID) -> Outcome:
     return Outcome(200, _view(rid, order_id, "returned"))
 
 
-async def expire_due(sessions: async_sessionmaker[AsyncSession], batch_size: int) -> int:
+async def expire_due(
+    sessions: async_sessionmaker[AsyncSession],
+    batch_size: int,
+    failed: set[UUID] | None = None,
+) -> int:
     """Expire up to `batch_size` due held reservations in one transaction. Returns the count.
 
-    FOR UPDATE SKIP LOCKED lets several sweepers (and concurrent commits) coexist.
+    FOR UPDATE SKIP LOCKED lets several sweepers (and concurrent commits) coexist. Ids in
+    `failed` are excluded from selection; ids that fail here are added to it, so a poisoned
+    reservation can neither roll back its neighbours nor be re-selected ahead of the rest.
+
+    Fast path: the whole batch in one savepoint with a single globally ordered stock pass
+    (no lock-order cycles). Only if that fails is each reservation isolated in its own savepoint.
     """
+    failed = failed if failed is not None else set()
     async with sessions() as session, session.begin():
         rows = (
             await session.execute(
                 text(
                     "SELECT id, order_id FROM reservations WHERE status = 'held' "
-                    "AND expires_at < now() ORDER BY expires_at LIMIT :n FOR UPDATE SKIP LOCKED"
+                    "AND expires_at < now() AND id <> ALL(:failed) "
+                    "ORDER BY expires_at LIMIT :n FOR UPDATE SKIP LOCKED"
                 ),
-                {"n": batch_size},
+                {"n": batch_size, "failed": list(failed)},
             )
         ).all()
-        if rows:
-            await _expire(session, [(r[0], r[1]) for r in rows])
-        return len(rows)
+        batch = [(r[0], r[1]) for r in rows]
+        if not batch:
+            return 0
+        try:
+            async with session.begin_nested():
+                await _expire(session, batch)
+            return len(batch)
+        except Exception:  # noqa: BLE001 - isolate the offender(s) below
+            log.warning("expiry_batch_failed_isolating", size=len(batch), exc_info=True)
+        done = 0
+        for rid, order_id in batch:
+            try:
+                async with session.begin_nested():
+                    await _expire(session, [(rid, order_id)])
+                done += 1
+            except Exception:  # noqa: BLE001
+                log.error("expiry_failed", reservation_id=str(rid), exc_info=True)
+                failed.add(rid)
+        return done

@@ -17,7 +17,7 @@ async def test_admin_set_and_show_stock(engine, settings, capsys):
     assert "kyiv" in out and "25" in out
     async with engine.connect() as conn:
         row = (await conn.execute(text("SELECT available, reserved FROM stock"))).one()
-    assert tuple(row) == (25, 0)
+    assert tuple(row) == (25, 4)  # reserved is NOT touched
 
 
 async def test_seed_demo_is_idempotent(engine, settings):
@@ -44,3 +44,17 @@ async def test_seed_demo_is_idempotent(engine, settings):
         ).one()
     assert counts[0] == 3 and counts[1] == 5
     assert counts[3] == 1  # re-seeding never overwrites existing stock
+
+
+async def test_set_stock_preserves_reserved(client, tokens, engine):
+    from catalog import admin
+    from catalog_support import action, reserve, reserve_body, stock_rows
+
+    world = await seed_world(engine, {("a", "kyiv"): 10})
+    p, w = world.products["a"], world.warehouses["kyiv"]
+    rid = (await reserve(client, tokens, reserve_body(lines=[(p, 4)]))).json()["reservation_id"]
+    await admin.set_stock(engine, p, w, 50)
+    assert await stock_rows(engine) == [("kyiv", 50, 4)]
+    r = await action(client, tokens, rid, "release")
+    assert r.status_code == 200
+    assert await stock_rows(engine) == [("kyiv", 54, 0)]

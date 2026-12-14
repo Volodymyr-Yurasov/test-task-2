@@ -1,6 +1,7 @@
 """Operator CLI.
 
 python -m catalog.admin set-stock --product <uuid> --warehouse <uuid> --available N
+      (sets ONLY `available`; `reserved` belongs to live reservations and is never changed)
 python -m catalog.admin show-stock --product <uuid>
 """
 
@@ -19,19 +20,19 @@ from catalog.settings import Settings
 async def set_stock(
     engine: AsyncEngine, product: uuid.UUID, warehouse: uuid.UUID, available: int
 ) -> None:
-    """Set available stock and reset reserved to 0 (e2e/test reset; skips held reservations)."""
+    """Set `available` only. `reserved` is left untouched: it is owned by live reservations."""
     if available < 0:
         raise ValueError("available must be >= 0")
     stmt = insert(Stock).values(
         product_id=product, warehouse_id=warehouse, available=available, reserved=0
-    )
+    )  # reserved=0 only applies to a brand-new row
     stmt = stmt.on_conflict_do_update(
         index_elements=[Stock.product_id, Stock.warehouse_id],
-        set_={"available": available, "reserved": 0},
+        set_={"available": available},
     )
     async with engine.begin() as conn:
         await conn.execute(stmt)
-    print(f"stock set: product={product} warehouse={warehouse} available={available} reserved=0")
+    print(f"stock set: product={product} warehouse={warehouse} available={available}")
 
 
 async def show_stock(engine: AsyncEngine, product: uuid.UUID) -> None:

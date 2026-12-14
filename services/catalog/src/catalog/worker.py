@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import signal
 from datetime import timedelta
+from uuid import UUID
 
 import structlog
 from shopflow_common.db import make_engine, session_factory
@@ -23,14 +24,28 @@ from catalog.settings import Settings
 log = structlog.get_logger("catalog.worker")
 
 
+async def sweep_pass(sessions: async_sessionmaker[AsyncSession], batch: int) -> int:
+    """Drain all due reservations batch by batch. Returns how many were expired.
+
+    Reservations that fail are skipped for the rest of this pass (they are retried on the next
+    pass), so one poisoned row cannot starve the rows behind it.
+    """
+    failed: set[UUID] = set()
+    total = 0
+    while True:
+        before = len(failed)
+        n = await expire_due(sessions, batch, failed)
+        total += n
+        if n + (len(failed) - before) < batch:
+            return total
+
+
 async def sweeper_loop(
     sessions: async_sessionmaker[AsyncSession], interval: float, batch: int
 ) -> None:
-    """Expire due reservations; drain a backlog batch by batch before sleeping."""
     while True:
         try:
-            while await expire_due(sessions, batch) == batch:
-                pass
+            await sweep_pass(sessions, batch)
         except Exception:  # noqa: BLE001 - never let one failure kill the loop
             log.error("expiry_sweep_failed", exc_info=True)
         await asyncio.sleep(interval)

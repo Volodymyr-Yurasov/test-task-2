@@ -6,8 +6,7 @@ Revises:
 
 import sqlalchemy as sa
 from alembic import op
-from shopflow_common.idempotency import idempotency_tables
-from shopflow_common.outbox import outbox_tables
+from shopflow_common.migrations.v1 import create_idempotency_v1, create_outbox_v1
 from sqlalchemy.dialects import postgresql as pg
 
 revision = "0001"
@@ -91,19 +90,22 @@ def upgrade() -> None:
         sa.CheckConstraint("qty > 0", name="ck_items_qty"),
     )
 
-    # Shared-library tables (outbox + idempotency keys, incl. the idempotency_status enum),
-    # created from the library's own table definitions on a scratch MetaData.
-    shared = sa.MetaData()
-    outbox_tables(shared)
-    idempotency_tables(shared)
-    shared.create_all(op.get_bind())
+    # Shared tables from the FROZEN v1 helpers (never from the live library models).
+    create_outbox_v1(op)
+    create_idempotency_v1(op)
 
 
 def downgrade() -> None:
-    shared = sa.MetaData()
-    outbox_tables(shared)
-    idempotency_tables(shared)
-    shared.drop_all(op.get_bind())
-    for table in ("reservation_items", "reservations", "stock", "warehouses", "products"):
+    for table in (
+        "idempotency_keys",
+        "outbox_aggregate_seq",
+        "outbox",
+        "reservation_items",
+        "reservations",
+        "stock",
+        "warehouses",
+        "products",
+    ):
         op.drop_table(table)
+    pg.ENUM(name="idempotency_status").drop(op.get_bind())
     pg.ENUM(name="reservation_status").drop(op.get_bind())
