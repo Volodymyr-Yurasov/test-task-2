@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 from shopflow_common.events import registry
 from shopflow_common.events.compat import check_compatible
 from shopflow_common.events.envelope import EventEnvelope
@@ -31,7 +31,6 @@ def _snapshot_files() -> dict[Path, tuple[str, int]]:
 def test_contracts_backward_compatible() -> None:
     problems: list[str] = []
     snapshots = _snapshot_files()
-    known = set(snapshots.values())
     for path, key in snapshots.items():
         if key not in registry.EVENTS:
             problems.append(f"{path.name}: snapshot has no registered model")
@@ -42,7 +41,6 @@ def test_contracts_backward_compatible() -> None:
             continue
         old = json.loads(path.read_text())
         problems += [f"{path.name}: {p}" for p in check_compatible(old, envelope_schema(*key))]
-    assert known or registry.EVENTS
     assert problems == []
 
 
@@ -55,19 +53,19 @@ def test_compat_checker_detects_breaking_change() -> None:
     assert check_compatible(old, old) == []
 
     removed = _schema({"a": {"type": "string"}}, ["a"])
-    assert any("b" in p and "removed" in p for p in check_compatible(old, removed))
+    assert check_compatible(old, removed) == ["b: property removed"]
 
     retyped = _schema({"a": {"type": "integer"}, "b": {"type": "integer"}}, ["a"])
-    assert any("a" in p and "type" in p for p in check_compatible(old, retyped))
+    assert check_compatible(old, retyped) == ["a: type changed from string to integer"]
 
     required = _schema({"a": {"type": "string"}, "b": {"type": "integer"}}, ["a", "b"])
-    assert any("b" in p and "required" in p for p in check_compatible(old, required))
+    assert check_compatible(old, required) == ["b: property became required"]
 
     uuid_to_str = check_compatible(
         _schema({"a": {"type": "string", "format": "uuid"}}, ["a"]),
         _schema({"a": {"type": "string"}}, ["a"]),
     )
-    assert uuid_to_str
+    assert uuid_to_str == ["a: type changed from string(uuid) to string"]
 
 
 def test_compat_checker_resolves_nested_refs_and_items() -> None:
@@ -81,11 +79,11 @@ def test_compat_checker_resolves_nested_refs_and_items() -> None:
 
     assert check_compatible(build("integer"), build("integer")) == []
     problems = check_compatible(build("integer"), build("string"))
-    assert any("lines" in p and "qty" in p for p in problems)
+    assert problems == ["lines[].qty: type changed from integer to string"]
 
     arr_old = _schema({"xs": {"type": "array", "items": {"type": "integer"}}}, [])
     arr_new = _schema({"xs": {"type": "array", "items": {"type": "string"}}}, [])
-    assert check_compatible(arr_old, arr_new)
+    assert check_compatible(arr_old, arr_new) == ["xs[]: type changed from integer to string"]
 
 
 def test_adding_optional_property_is_compatible() -> None:
@@ -153,3 +151,115 @@ def test_export_writes_sorted_snapshots(tmp_path: Path) -> None:
     assert text.endswith("}\n")
     assert json.loads(text) == envelope_schema("order.confirmed", 1)
     assert text == json.dumps(json.loads(text), indent=2, sort_keys=True) + "\n"
+
+
+def _opt_model(qty: dict[str, Any], required: list[str]) -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {"m": {"anyOf": [{"$ref": "#/$defs/M"}, {"type": "null"}]}},
+        "required": [],
+        "$defs": {"M": _schema({"qty": qty, "z": {"type": "string"}}, required)},
+    }
+
+
+def test_union_branches_are_compared_structurally() -> None:
+    old = _opt_model({"type": "integer"}, ["qty"])
+    assert check_compatible(old, old) == []
+    assert check_compatible(old, _opt_model({"type": "string"}, ["qty"])) == [
+        "m.qty: type changed from integer to string"
+    ]
+    assert check_compatible(old, _opt_model({"type": "integer"}, ["qty", "z"])) == [
+        "m.z: property became required"
+    ]
+    removed = _opt_model({"type": "integer"}, ["qty"])
+    del removed["$defs"]["M"]["properties"]["z"]
+    assert check_compatible(old, removed) == ["m.z: property removed"]
+
+    narrowed = {**old, "properties": {"m": {"$ref": "#/$defs/M"}}}
+    assert check_compatible(old, narrowed) == ["m: union branch removed (null)"]
+    widened = {
+        **old,
+        "properties": {
+            "m": {"anyOf": [{"$ref": "#/$defs/M"}, {"type": "null"}, {"type": "string"}]}
+        },
+    }
+    assert check_compatible(old, widened) == []
+
+    arr_old = _schema(
+        {"x": {"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]}}, []
+    )
+    arr_new = _schema(
+        {"x": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]}}, []
+    )
+    assert check_compatible(arr_old, arr_new) == ["x[]: type changed from integer to string"]
+
+
+def test_const_enum_additional_properties_and_optional() -> None:
+    assert check_compatible(
+        _schema({"a": {"const": "x"}}, []), _schema({"a": {"const": "y"}}, [])
+    ) == ["a: const changed from 'x'"]
+    old_enum = _schema({"a": {"type": "string", "enum": ["p", "q"]}}, [])
+    assert check_compatible(old_enum, _schema({"a": {"type": "string", "enum": ["p"]}}, [])) == [
+        "a: enum value removed 'q'"
+    ]
+    assert (
+        check_compatible(old_enum, _schema({"a": {"type": "string", "enum": ["p", "q", "r"]}}, []))
+        == []
+    )
+
+    open_ = _schema({"a": {"type": "string"}}, [])
+    closed = _schema({"a": {"type": "string"}}, [], additionalProperties=False)
+    assert check_compatible(open_, closed) == ["<root>: additionalProperties narrowed to false"]
+    assert check_compatible(closed, open_) == []
+
+    req = _schema({"a": {"type": "string"}}, ["a"])
+    opt = _schema({"a": {"type": "string"}}, [])
+    assert check_compatible(req, opt) == ["a: property became optional"]
+
+
+def test_recursive_refs_terminate() -> None:
+    def tree(t: str) -> dict[str, Any]:
+        return {
+            "$ref": "#/$defs/Node",
+            "$defs": {
+                "Node": _schema(
+                    {
+                        "v": {"type": t},
+                        "kids": {"type": "array", "items": {"$ref": "#/$defs/Node"}},
+                    },
+                    ["v"],
+                )
+            },
+        }
+
+    assert check_compatible(tree("integer"), tree("integer")) == []
+    assert check_compatible(tree("integer"), tree("string")) == [
+        "v: type changed from integer to string"
+    ]
+
+
+def test_guard_catches_modified_real_payload() -> None:
+    snapshot = json.loads((contracts_dir() / snapshot_name("order.confirmed", 1)).read_text())
+
+    class Dropped(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        order_id: uuid.UUID
+        user_id: uuid.UUID
+        total_cents: int
+        reservation_id: uuid.UUID
+
+    class Retyped(BaseModel):
+        model_config = ConfigDict(extra="forbid", frozen=True)
+        order_id: uuid.UUID
+        user_id: uuid.UUID
+        total_cents: str
+        reservation_id: uuid.UUID
+        payment_id: uuid.UUID
+
+    dropped = EventEnvelope[Dropped].model_json_schema()
+    problems = check_compatible(snapshot, dropped)
+    assert "payload.payment_id: property removed" in problems
+    retyped = EventEnvelope[Retyped].model_json_schema()
+    assert "payload.total_cents: type changed from integer to string" in check_compatible(
+        snapshot, retyped
+    )
