@@ -1,0 +1,77 @@
+{
+  "$defs": {
+    "PaymentRefundedV1": {
+      "additionalProperties": false,
+      "properties": {
+        "amount_cents": {
+          "title": "Amount Cents",
+          "type": "integer"
+        },
+        "order_id": {
+          "format": "uuid",
+          "title": "Order Id",
+          "type": "string"
+        },
+        "payment_id": {
+          "format": "uuid",
+          "title": "Payment Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "payment_id",
+        "order_id",
+        "amount_cents"
+      ],
+      "title": "PaymentRefundedV1",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "aggregate_id": {
+      "format": "uuid",
+      "title": "Aggregate Id",
+      "type": "string"
+    },
+    "aggregate_seq": {
+      "title": "Aggregate Seq",
+      "type": "integer"
+    },
+    "message_id": {
+      "format": "uuid",
+      "title": "Message Id",
+      "type": "string"
+    },
+    "occurred_at": {
+      "format": "date-time",
+      "title": "Occurred At",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/PaymentRefundedV1"
+    },
+    "producer": {
+      "title": "Producer",
+      "type": "string"
+    },
+    "type": {
+      "title": "Type",
+      "type": "string"
+    },
+    "version": {
+      "title": "Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "type",
+    "version",
+    "aggregate_id",
+    "aggregate_seq",
+    "producer",
+    "payload"
+  ],
+  "title": "EventEnvelope[PaymentRefundedV1]",
+  "type": "object"
+}

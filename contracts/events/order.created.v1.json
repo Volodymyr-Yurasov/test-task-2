@@ -1,0 +1,110 @@
+{
+  "$defs": {
+    "OrderCreatedV1": {
+      "additionalProperties": false,
+      "properties": {
+        "lines": {
+          "items": {
+            "$ref": "#/$defs/OrderLineV1"
+          },
+          "title": "Lines",
+          "type": "array"
+        },
+        "order_id": {
+          "format": "uuid",
+          "title": "Order Id",
+          "type": "string"
+        },
+        "total_cents": {
+          "title": "Total Cents",
+          "type": "integer"
+        },
+        "user_id": {
+          "format": "uuid",
+          "title": "User Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "order_id",
+        "user_id",
+        "lines",
+        "total_cents"
+      ],
+      "title": "OrderCreatedV1",
+      "type": "object"
+    },
+    "OrderLineV1": {
+      "additionalProperties": false,
+      "properties": {
+        "product_id": {
+          "format": "uuid",
+          "title": "Product Id",
+          "type": "string"
+        },
+        "qty": {
+          "title": "Qty",
+          "type": "integer"
+        },
+        "unit_price_cents": {
+          "title": "Unit Price Cents",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "product_id",
+        "qty",
+        "unit_price_cents"
+      ],
+      "title": "OrderLineV1",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "aggregate_id": {
+      "format": "uuid",
+      "title": "Aggregate Id",
+      "type": "string"
+    },
+    "aggregate_seq": {
+      "title": "Aggregate Seq",
+      "type": "integer"
+    },
+    "message_id": {
+      "format": "uuid",
+      "title": "Message Id",
+      "type": "string"
+    },
+    "occurred_at": {
+      "format": "date-time",
+      "title": "Occurred At",
+      "type": "string"
+    },
+    "payload": {
+      "$ref": "#/$defs/OrderCreatedV1"
+    },
+    "producer": {
+      "title": "Producer",
+      "type": "string"
+    },
+    "type": {
+      "title": "Type",
+      "type": "string"
+    },
+    "version": {
+      "title": "Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "type",
+    "version",
+    "aggregate_id",
+    "aggregate_seq",
+    "producer",
+    "payload"
+  ],
+  "title": "EventEnvelope[OrderCreatedV1]",
+  "type": "object"
+}

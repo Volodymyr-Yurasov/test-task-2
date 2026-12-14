@@ -26,6 +26,6 @@ lint:
 	uv run ruff format --check .
 	uv run mypy libs
 
-# Filled in by later tasks (event schema snapshot check)
+# Regenerate event JSON Schema snapshots (commit the result deliberately)
 contracts:
-	uv run pytest -m unit -k contract
+	uv run python -m shopflow_common.events.export
