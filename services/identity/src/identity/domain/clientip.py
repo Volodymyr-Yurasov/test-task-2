@@ -10,7 +10,9 @@ _TRUSTED_PROXY_NETS = [
 
 def client_ip(peer: str | None, forwarded_for: str | None) -> str:
     """The peer address, unless the peer is a private-network host (our gateway); then the
-    first X-Forwarded-For entry. Identity is not exposed publicly, so a public peer's
+    RIGHTMOST X-Forwarded-For entry: with exactly one trusted hop, that is the address the
+    gateway appended; everything to its left is client-controlled.
+    Identity is not exposed publicly, so a public peer's
     header is never trusted (it could be forged to dodge the limiter)."""
     if not peer:
         return "unknown"
@@ -19,9 +21,9 @@ def client_ip(peer: str | None, forwarded_for: str | None) -> str:
     except ValueError:
         return peer
     if forwarded_for and any(peer_ip in net for net in _TRUSTED_PROXY_NETS):
-        first = forwarded_for.split(",")[0].strip()
+        last = forwarded_for.split(",")[-1].strip()
         try:
-            return str(ipaddress.ip_address(first))
+            return str(ipaddress.ip_address(last))
         except ValueError:
             pass
     return peer

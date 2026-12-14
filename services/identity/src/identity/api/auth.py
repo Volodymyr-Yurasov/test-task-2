@@ -93,10 +93,15 @@ async def login(body: LoginRequest, request: Request) -> dict[str, object]:
     )
     fail_key = f"login_fail:{ip}:{body.email}"
 
-    # Checked BEFORE the password and before any lookup, so a locked response says
-    # nothing about whether the email exists.
-    failures = int(await st.redis.get(fail_key) or 0)
-    if failures >= settings.login_max_failures:
+    # Reserve an attempt ATOMICALLY before touching the password: INCR (+ EXPIRE NX, so the
+    # window starts at the first attempt) in one MULTI. A read-then-check scheme would let a
+    # parallel burst all read a low count while argon2 runs. Nothing below depends on whether
+    # the email exists, so a locked response reveals nothing about it.
+    pipe = st.redis.pipeline(transaction=True)
+    pipe.incr(fail_key)
+    pipe.expire(fail_key, settings.login_window_seconds, nx=True)
+    attempts = int((await pipe.execute())[0])
+    if attempts > settings.login_max_failures:
         ttl = await st.redis.ttl(fail_key)
         raise HTTPException(
             status_code=429,
@@ -111,16 +116,13 @@ async def login(body: LoginRequest, request: Request) -> dict[str, object]:
     # Unknown email: still verify against a dummy hash so timing does not reveal existence.
     ok = await verify_password_async(user.password_hash if user else dummy_hash(), body.password)
     if user is None or not ok:
-        pipe = st.redis.pipeline(transaction=True)
-        pipe.incr(fail_key)
-        pipe.expire(
-            fail_key, settings.login_window_seconds, nx=True
-        )  # window starts at 1st failure
-        await pipe.execute()
         raise _invalid_credentials()
-    # NOTE: a successful login deliberately does NOT reset the failure counter. Resetting
-    # would be an oracle: an attacker holding one valid account could interleave logins to
-    # that account to wipe their guess count against another. The window simply expires.
+    # Only failures count: give the reserved attempt back (never below 0). A successful login
+    # deliberately does NOT reset the counter to 0. Resetting would be an oracle: an attacker
+    # holding one valid account could interleave logins to wipe their guess count. The window
+    # simply expires.
+    if int(await st.redis.decr(fail_key)) < 0:
+        await st.redis.incr(fail_key)
 
     async with st.sessions() as session, session.begin():
         refresh = await refresh_tokens.create(

@@ -146,6 +146,18 @@ async def test_login_bruteforce_locks_after_5(client):
     assert other.status_code == 200
 
 
+async def test_login_bruteforce_parallel_burst_is_bounded(client):
+    await register(client, "burst@example.com")
+    body = {"email": "burst@example.com", "password": "wrong-password"}
+    xff = {"X-Forwarded-For": "203.0.113.50"}
+    rs = await asyncio.gather(
+        *(client.post("/auth/login", json=body, headers=xff) for _ in range(20))
+    )
+    codes = [r.status_code for r in rs]
+    assert codes.count(401) <= 5 and codes.count(401) + codes.count(429) == 20, codes
+    assert codes.count(429) >= 15
+
+
 async def test_jwks_publishes_two_keys_and_tokens_verify_with_shopflow_common_verifier(
     client, secrets_dir
 ):
