@@ -7,6 +7,7 @@
 
 Files:
   jwt_key_1.pem, jwt_key_2.pem      RSA-2048 private keys (RS256 signing, JWKS rotation)
+  jwt_kek                           Fernet key that encrypts signing keys in the identity DB
   payments_hmac.key                 shared HMAC-SHA256 key for payment callbacks
   db_<svc>_password                 Postgres role passwords (+ db_postgres_password superuser)
   rabbit_<svc>_password             RabbitMQ passwords (+ rabbit_admin_password)
@@ -24,6 +25,7 @@ import os
 import secrets
 from pathlib import Path
 
+from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
@@ -243,6 +245,7 @@ def main() -> None:
 
     for n in (1, 2):
         put(f"jwt_key_{n}.pem", rsa_pem())
+    put("jwt_kek", Fernet.generate_key().decode())  # never regenerated unless --force
     put("payments_hmac.key", secrets.token_hex(32))
     put("db_postgres_password", token())
     for svc in DB_SERVICES:

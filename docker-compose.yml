@@ -80,6 +80,63 @@ services:
       timeout: 3s
       retries: 20
 
+  identity-migrate:
+    build:
+      context: .
+      dockerfile: services/identity/Dockerfile
+    # One-shot: schema migration, then idempotent seed (signing keys + service clients).
+    command: ["sh", "-c", "alembic upgrade head && python -m identity.seed"]
+    environment:
+      OTLP_ENDPOINT: http://jaeger:4317
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    secrets:
+      - db_identity_password
+      - jwt_kek
+      - jwt_key_1.pem
+      - jwt_key_2.pem
+      - client_gateway_secret
+      - client_orders_secret
+      - client_payments_secret
+      - client_notifications_secret
+      - client_catalog_secret
+      - client_ops_secret
+
+  identity-api:
+    build:
+      context: .
+      dockerfile: services/identity/Dockerfile
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      OTLP_ENDPOINT: http://jaeger:4317
+    depends_on:
+      identity-migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    secrets:
+      - db_identity_password
+      - jwt_kek
+    ports:
+      - "127.0.0.1:8001:8000"   # local debugging only; other services use the compose network
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
 volumes:
   pgdata:
   rabbitmq-data:
@@ -101,3 +158,21 @@ secrets:
     file: ./infra/secrets/db_notifications_password
   rabbitmq_definitions.json:
     file: ./infra/secrets/rabbitmq_definitions.json
+  jwt_kek:
+    file: ./infra/secrets/jwt_kek
+  jwt_key_1.pem:
+    file: ./infra/secrets/jwt_key_1.pem
+  jwt_key_2.pem:
+    file: ./infra/secrets/jwt_key_2.pem
+  client_gateway_secret:
+    file: ./infra/secrets/client_gateway_secret
+  client_orders_secret:
+    file: ./infra/secrets/client_orders_secret
+  client_payments_secret:
+    file: ./infra/secrets/client_payments_secret
+  client_notifications_secret:
+    file: ./infra/secrets/client_notifications_secret
+  client_catalog_secret:
+    file: ./infra/secrets/client_catalog_secret
+  client_ops_secret:
+    file: ./infra/secrets/client_ops_secret

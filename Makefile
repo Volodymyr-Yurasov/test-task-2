@@ -24,7 +24,7 @@ test-e2e:
 lint:
 	uv run ruff check .
 	uv run ruff format --check .
-	uv run mypy libs
+	uv run mypy libs services/*/src
 
 # Regenerate event JSON Schema snapshots (commit the result deliberately)
 contracts:
