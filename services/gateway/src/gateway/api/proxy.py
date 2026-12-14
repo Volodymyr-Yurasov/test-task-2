@@ -56,11 +56,47 @@ def to_response(resp: httpx.Response) -> Response:
     return out
 
 
+class PayloadTooLarge(Exception):
+    pass
+
+
+def payload_too_large() -> JSONResponse:
+    return JSONResponse({"error": "payload_too_large"}, status_code=413)
+
+
+async def read_body(request: Request, cap: int) -> bytes:
+    """Read the request body, never buffering more than ``cap`` bytes.
+
+    A declared Content-Length over the cap is rejected before reading anything; otherwise
+    (chunked, or a lying Content-Length) the stream is counted and cut off on crossing.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > cap:
+                raise PayloadTooLarge
+        except ValueError:
+            pass  # malformed: fall through to the counted read
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > cap:
+            raise PayloadTooLarge
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def forward(request: Request, name: str, path: str) -> Response:
     upstream: Upstream = request.app.state.upstreams[name]
+    try:
+        body = await read_body(request, request.app.state.settings.max_body_bytes)
+    except PayloadTooLarge:
+        log.info("payload_too_large", upstream=name, path=path)
+        return payload_too_large()
     url = path + (f"?{request.url.query}" if request.url.query else "")
     outgoing = upstream.client.build_request(
-        request.method, url, headers=forwarded_headers(request), content=await request.body()
+        request.method, url, headers=forwarded_headers(request), content=body
     )
     try:
         resp = await upstream.breaker.call(lambda: upstream.client.send(outgoing))

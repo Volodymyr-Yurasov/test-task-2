@@ -48,7 +48,7 @@ def clock() -> Clock:
 @pytest.fixture
 def mock() -> Iterator[respx.MockRouter]:
     with respx.mock(assert_all_called=False) as router:
-        router.post(UPSTREAMS["identity"] + "/oauth/token").respond(
+        router.post(UPSTREAMS["identity"] + "/oauth/token", name="token").respond(
             200, json={"access_token": "svc-token", "expires_in": 900, "token_type": "Bearer"}
         )
         yield router

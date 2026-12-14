@@ -244,3 +244,71 @@ async def test_aggregate_hanging_orders_503_and_counts(client, keys, mock, setti
     assert r.status_code == 503
     details = (await client.get("/health/details")).json()
     assert details["upstreams"]["orders"]["failures"] == 1
+
+
+async def test_token_endpoint_down_gives_partial_without_breaker_verdict(client, keys, mock):
+    user, oid = str(uuid.uuid4()), uuid.uuid4()
+    setup_order(mock, user, oid)
+    pay = setup_payment(mock, oid)
+    cat = setup_catalog(mock)
+    mock["token"].mock(side_effect=httpx.ConnectError("identity down"))
+    auth = keys.auth(user)
+    for _ in range(6):
+        r = await client.get(f"/me/orders/{oid}", headers=auth)
+        assert r.status_code == 200
+        body = r.json()
+        assert body["partial"] is True
+        assert body["unavailable"] == ["payments", "catalog"]
+        assert body["order"]["id"] == str(oid)
+    assert pay.call_count == cat.call_count == 0
+    ups = (await client.get("/health/details")).json()["upstreams"]
+    for name in ("payments", "catalog"):
+        assert ups[name] == {"state": "closed", "failures": 0, "opened_at": None}
+    # Identity recovers: the next request fetches a token and is complete again.
+    mock["token"].mock(side_effect=None)
+    mock["token"].respond(200, json={"access_token": "svc-token", "expires_in": 900})
+    body = (await client.get(f"/me/orders/{oid}", headers=auth)).json()
+    assert body["partial"] is False and body["payment"] == PAYMENT
+
+
+async def test_token_endpoint_hanging_is_bounded_and_no_verdict(client, keys, mock, settings):
+    settings.token_timeout_seconds = 0.2
+    user, oid = str(uuid.uuid4()), uuid.uuid4()
+    setup_order(mock, user, oid)
+    setup_payment(mock, oid)
+    setup_catalog(mock)
+
+    async def hang(request):
+        await asyncio.sleep(5)
+        return httpx.Response(200, json={"access_token": "late", "expires_in": 900})
+
+    mock["token"].mock(side_effect=hang)
+    r = await client.get(f"/me/orders/{oid}", headers=keys.auth(user))
+    body = r.json()
+    assert body["partial"] is True and body["unavailable"] == ["payments", "catalog"]
+    ups = (await client.get("/health/details")).json()["upstreams"]
+    assert ups["payments"]["failures"] == ups["catalog"]["failures"] == 0
+
+
+async def test_cached_products_need_no_service_token(client, keys, mock, redis):
+    user, oid = str(uuid.uuid4()), uuid.uuid4()
+    setup_order(mock, user, oid)
+    setup_payment(mock, oid)
+    setup_catalog(mock)
+    auth = keys.auth(user)
+    await client.get(f"/me/orders/{oid}", headers=auth)  # warms the cache
+    tokens = mock["token"].call_count
+    # The token is cached in-process, so the catalog is skipped and no fetch happens either.
+    body = (await client.get(f"/me/orders/{oid}", headers=auth)).json()
+    assert body["partial"] is False and len(body["products"]) == 2
+    assert mock["token"].call_count == tokens
+
+
+async def test_service_token_sent_as_bearer_once(client, keys, mock):
+    user, oid = str(uuid.uuid4()), uuid.uuid4()
+    setup_order(mock, user, oid)
+    pay = setup_payment(mock, oid)
+    setup_catalog(mock)
+    await client.get(f"/me/orders/{oid}", headers=keys.auth(user))
+    assert pay.calls.last.request.headers["authorization"] == "Bearer svc-token"
+    assert mock["token"].call_count == 1  # one fetch shared by payments and catalog

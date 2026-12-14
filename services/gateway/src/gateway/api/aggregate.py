@@ -37,6 +37,30 @@ class Unavailable(Exception):
     """An upstream answered, but not with something usable (5xx, unexpected status)."""
 
 
+class TokenUnavailable(Exception):
+    """The gateway's service token could not be obtained (identity down or slow)."""
+
+
+async def service_auth(up: Upstream, seconds: float) -> dict[str, str]:
+    """Get the bearer for ``up`` BEFORE its breaker is involved, under its own deadline.
+
+    Identity trouble must not count against payments/catalog: a failure here makes the
+    upstream unavailable for this request (partial) but gives its breaker no verdict.
+    """
+    try:
+        async with asyncio.timeout(seconds):
+            token = await up.token_client().token()
+    except (httpx.HTTPError, TimeoutError, KeyError, ValueError) as exc:
+        raise TokenUnavailable(f"service token for {up.name}: {exc!r}") from exc
+    return {"authorization": f"Bearer {token}"}
+
+
+def _check_auth(up: Upstream, resp: httpx.Response) -> None:
+    if resp.status_code == 401:  # token revoked/rotated: refetch next time
+        up.token_client().invalidate()
+        raise Unavailable(f"{up.name} rejected the service token")
+
+
 def product_cache_key(product_id: str) -> str:
     return f"cache:product:{product_id}"
 
@@ -59,13 +83,18 @@ async def _guarded(
     return await up.breaker.call(lambda: _bounded(request(), seconds))
 
 
-async def fetch_payment(up: Upstream, order_id: UUID, per_call_s: float) -> dict[str, Any] | None:
-    client = up.svc()
+async def fetch_payment(
+    up: Upstream, order_id: UUID, per_call_s: float, token_s: float
+) -> dict[str, Any] | None:
+    auth = await service_auth(up, token_s)
     resp = await _guarded(
         up,
-        lambda: client.get("/payments", params={"order_id": str(order_id)}, timeout=per_call_s),
+        lambda: up.client.get(
+            "/payments", params={"order_id": str(order_id)}, headers=auth, timeout=per_call_s
+        ),
         per_call_s,
     )
+    _check_auth(up, resp)
     if resp.status_code == 404:
         return None  # no payment yet (e.g. the saga failed before authorization)
     if resp.status_code != 200:
@@ -75,7 +104,7 @@ async def fetch_payment(up: Upstream, order_id: UUID, per_call_s: float) -> dict
 
 
 async def fetch_products(
-    up: Upstream, redis: Redis, ids: list[str], per_call_s: float, ttl: int
+    up: Upstream, redis: Redis, ids: list[str], per_call_s: float, ttl: int, token_s: float
 ) -> list[dict[str, Any]]:
     """Cache-then-catalog. Only name and price are cached: stock is NEVER cached."""
     found: dict[str, dict[str, Any]] = {}
@@ -92,12 +121,15 @@ async def fetch_products(
 
     missing = [pid for pid in ids if pid not in found]
     if missing:
-        client = up.svc()
+        auth = await service_auth(up, token_s)
         resp = await _guarded(
             up,
-            lambda: client.get("/products", params={"ids": ",".join(missing)}, timeout=per_call_s),
+            lambda: up.client.get(
+                "/products", params={"ids": ",".join(missing)}, headers=auth, timeout=per_call_s
+            ),
             per_call_s,
         )
+        _check_auth(up, resp)
         if resp.status_code != 200:
             raise Unavailable(f"catalog answered {resp.status_code}")
         fresh = {
@@ -146,10 +178,11 @@ async def my_order(order_id: UUID, request: Request, claims: User) -> Response:
 
     # Each upstream call carries its own deadline (inside its breaker); the outer bound only
     # caps the cache round-trips around it, so it gets a little slack.
-    outer = timeout + OUTER_SLACK_S
+    token_s = settings.token_timeout_seconds
+    outer = token_s + timeout + OUTER_SLACK_S
     product_ids = list(dict.fromkeys(str(line["product_id"]) for line in order.get("lines", [])))
     payment_result, products_result = await asyncio.gather(
-        _bounded(fetch_payment(st.upstreams["payments"], order_id, timeout), outer),
+        _bounded(fetch_payment(st.upstreams["payments"], order_id, timeout, token_s), outer),
         _bounded(
             fetch_products(
                 st.upstreams["catalog"],
@@ -157,6 +190,7 @@ async def my_order(order_id: UUID, request: Request, claims: User) -> Response:
                 product_ids,
                 timeout,
                 settings.product_cache_ttl_seconds,
+                token_s,
             ),
             outer,
         ),
@@ -198,7 +232,7 @@ def _detail(resp: httpx.Response) -> Any:
 def _log_failure(upstream: str, exc: BaseException) -> None:
     if isinstance(exc, asyncio.CancelledError):
         raise exc
-    expected = (CircuitOpen, Unavailable, httpx.HTTPError, TimeoutError)
+    expected = (CircuitOpen, Unavailable, TokenUnavailable, httpx.HTTPError, TimeoutError)
     log.warning(
         "aggregate_upstream_unavailable",
         upstream=upstream,

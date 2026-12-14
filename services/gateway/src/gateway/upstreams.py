@@ -1,8 +1,9 @@
-"""Upstream services: an HTTP client (plus an optional service-token client) and a breaker."""
+"""Upstream services: an HTTP client, its circuit breaker and (optionally) service tokens."""
 
 from dataclasses import dataclass
 
 import httpx
+from shopflow_common.auth import ServiceTokenClient
 
 from gateway.domain.breaker import CircuitBreaker
 
@@ -10,16 +11,16 @@ from gateway.domain.breaker import CircuitBreaker
 @dataclass
 class Upstream:
     name: str
-    client: httpx.AsyncClient  # no auth of its own: the caller's token is forwarded
+    # No auth of its own: proxied calls forward the caller's token; aggregation calls
+    # attach the gateway's service token explicitly (fetched OUTSIDE the breaker).
+    client: httpx.AsyncClient
     breaker: CircuitBreaker
-    service_client: httpx.AsyncClient | None = None  # bearer = gateway service token
+    tokens: ServiceTokenClient | None = None
 
-    def svc(self) -> httpx.AsyncClient:
-        if self.service_client is None:
+    def token_client(self) -> ServiceTokenClient:
+        if self.tokens is None:
             raise RuntimeError(f"upstream {self.name!r} has no service-token client")
-        return self.service_client
+        return self.tokens
 
     async def aclose(self) -> None:
         await self.client.aclose()
-        if self.service_client is not None:
-            await self.service_client.aclose()

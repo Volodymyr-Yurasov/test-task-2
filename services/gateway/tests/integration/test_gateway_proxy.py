@@ -179,3 +179,41 @@ async def test_peer_is_direct_client(app, mock):
     async with client_for(app, peer="192.0.2.77") as c:
         await c.post("/auth/refresh", json={}, headers={"X-Forwarded-For": "10.0.0.1"})
     assert route.calls.last.request.headers["x-forwarded-for"] == "10.0.0.1, 192.0.2.77"
+
+
+MiB = 1024 * 1024
+
+
+@pytest.mark.parametrize("path", ["/auth/login", "/orders"])
+async def test_oversized_content_length_413_without_upstream_call(client, keys, mock, path):
+    upstream = mock.route(host__in=("identity.test", "orders.test")).respond(200, json={})
+    headers = {**keys.auth(), "Idempotency-Key": "k", "Content-Type": "application/json"}
+    r = await client.post(path, content=b"x" * (MiB + 1), headers=headers)
+    assert r.status_code == 413
+    assert r.json() == {"error": "payload_too_large"}
+    assert upstream.call_count == 0
+
+
+@pytest.mark.parametrize("path", ["/auth/login", "/orders"])
+async def test_chunked_body_crossing_cap_413_without_upstream_call(client, keys, mock, path):
+    upstream = mock.route(host__in=("identity.test", "orders.test")).respond(200, json={})
+    sent = 0
+
+    async def chunks():
+        nonlocal sent
+        for _ in range(64):  # 64 x 64 KiB = 4 MiB, no Content-Length
+            sent += 1
+            yield b"y" * (64 * 1024)
+
+    headers = {**keys.auth(), "Idempotency-Key": "k", "Content-Type": "application/json"}
+    r = await client.post(path, content=chunks(), headers=headers)
+    assert r.status_code == 413
+    assert r.json() == {"error": "payload_too_large"}
+    assert upstream.call_count == 0
+
+
+async def test_body_at_cap_is_forwarded(client, mock):
+    route = mock.post(UPSTREAMS["identity"] + "/auth/register").respond(201, json={})
+    r = await client.post("/auth/register", content=b"z" * MiB)
+    assert r.status_code == 201
+    assert len(route.calls.last.request.content) == MiB

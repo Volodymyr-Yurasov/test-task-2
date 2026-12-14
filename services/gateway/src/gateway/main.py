@@ -8,7 +8,6 @@ from fastapi import FastAPI
 from shopflow_common.auth import JwksVerifier, ServiceTokenClient
 from shopflow_common.auth.deps import install_verifier
 from shopflow_common.health import health_router
-from shopflow_common.http.client import make_client
 from shopflow_common.logging import configure_logging
 from shopflow_common.metrics import metrics_router
 from shopflow_common.telemetry import setup_telemetry
@@ -48,9 +47,6 @@ def create_app(
             socket_timeout=settings.redis_timeout_seconds,
             socket_connect_timeout=settings.redis_timeout_seconds,
         )
-        tokens = ServiceTokenClient(
-            settings.token_url, "gateway", settings.resolved_client_secret(), SERVICE_SCOPES
-        )
         timeout = settings.proxy_timeout_seconds
         urls = {
             "identity": settings.identity_url,
@@ -58,16 +54,20 @@ def create_app(
             "catalog": settings.catalog_url,
             "payments": settings.payments_url,
         }
+        token_http = httpx.AsyncClient(timeout=settings.token_timeout_seconds)
+        tokens = ServiceTokenClient(
+            settings.token_url,
+            "gateway",
+            settings.resolved_client_secret(),
+            SERVICE_SCOPES,
+            http_client=token_http,
+        )
         upstreams = {
             name: Upstream(
                 name=name,
                 client=httpx.AsyncClient(base_url=url, timeout=timeout),
                 breaker=breaker(name),
-                service_client=(
-                    make_client(url, tokens, timeout=settings.aggregate_timeout_seconds)
-                    if name in ("catalog", "payments")
-                    else None
-                ),
+                tokens=tokens if name in ("catalog", "payments") else None,
             )
             for name, url in urls.items()
         }
@@ -77,6 +77,7 @@ def create_app(
         finally:
             for up in upstreams.values():
                 await up.aclose()
+            await token_http.aclose()
             await app.state.redis.aclose()
 
     app = FastAPI(title="ShopFlow gateway", lifespan=lifespan)

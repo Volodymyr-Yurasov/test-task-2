@@ -29,6 +29,11 @@ class Settings(BaseServiceSettings):
     breaker_half_open_max: int = 1
 
     proxy_timeout_seconds: float = 10.0
+    # Public edge: request bodies are capped before anything is buffered (413 beyond).
+    max_body_bytes: int = 1024 * 1024
+    # Deadline for fetching the gateway's service token (identity), separate from the
+    # upstream call it is for, so identity trouble is never blamed on that upstream.
+    token_timeout_seconds: float = 1.0
     aggregate_timeout_seconds: float = 2.0
     product_cache_ttl_seconds: int = 60
 
