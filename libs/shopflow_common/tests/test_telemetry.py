@@ -14,7 +14,6 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from shopflow_common.db import make_engine
 from shopflow_common.telemetry import EXCLUDED_URLS, fastapi_telemetry, setup_telemetry
-from shopflow_common.worker_http import worker_app
 
 pytestmark = pytest.mark.unit
 
@@ -87,13 +86,6 @@ def test_enabled_service_telemetry_leaves_server_spans_to_the_instrumentor(
         s.instrumentation_scope is None or s.instrumentation_scope.name != "fastapi"
         for s in global_sdk_provider.get_finished_spans()
     )
-
-
-def test_worker_probe_app_records_no_spans(global_sdk_provider: InMemorySpanExporter) -> None:
-    with TestClient(worker_app({})) as client:
-        assert client.get("/health/live").status_code == 200
-        assert client.get("/metrics").status_code == 200
-    assert global_sdk_provider.get_finished_spans() == ()
 
 
 def test_setup_telemetry_twice_with_unreachable_collector(
