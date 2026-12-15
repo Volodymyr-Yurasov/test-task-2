@@ -205,6 +205,16 @@ services:
     tmpfs:
       - /tmp
     stop_grace_period: 15s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9100/health/ready', timeout=2).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
     secrets:
       - db_catalog_password
       - rabbit_catalog_password
@@ -278,6 +288,16 @@ services:
     tmpfs:
       - /tmp
     stop_grace_period: 15s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9100/health/ready', timeout=2).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
     secrets:
       - db_payments_password
       - rabbit_payments_password
@@ -360,6 +380,16 @@ services:
     tmpfs:
       - /tmp
     stop_grace_period: 15s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9100/health/ready', timeout=2).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
     secrets:
       - db_orders_password
       - rabbit_orders_password
@@ -443,6 +473,16 @@ services:
     tmpfs:
       - /tmp
     stop_grace_period: 15s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9100/health/ready', timeout=2).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
     secrets:
       - db_notifications_password
       - rabbit_notifications_password
