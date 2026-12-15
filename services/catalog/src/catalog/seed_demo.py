@@ -1,13 +1,19 @@
-"""Idempotent demo data: 3 warehouses, 5 products with stock. Run after migrations.
+"""Idempotent demo data: 3 warehouses, 6 products with stock.
 
-  python -m catalog.seed_demo
+  python -m catalog.seed_demo [--json]
 
-Fixed UUIDs make re-runs and e2e scripts predictable. Existing rows (incl. stock levels) are
-never overwritten.
+Run inside the catalog container (it uses catalog's own DB credentials); the stack-level
+entry point is scripts/load_demo_data.py. Fixed UUIDs make re-runs and e2e scripts
+predictable. Existing rows (incl. stock levels) are never overwritten, so re-running never
+undoes live reservations or operator changes; use `python -m catalog.admin set-stock` to
+reset a level.
 """
 
+import argparse
 import asyncio
+import json
 import uuid
+from typing import Any
 
 import structlog
 from sqlalchemy import text
@@ -33,6 +39,8 @@ PRODUCTS = {
     "SKU-MONITOR": ("27in monitor", 22900, {"odesa": 10}),
     "SKU-HEADSET": ("USB headset", 5900, {"kyiv": 15, "lviv": 15, "odesa": 15}),  # spread
     "SKU-CABLE": ("USB-C cable", 900, {"kyiv": 200, "odesa": 100}),
+    # Single-warehouse product for load/e2e scenarios: one set-stock call resets it.
+    "SKU-WIDGET": ("Test widget", 1000, {"kyiv": 50}),
 }
 
 
@@ -68,14 +76,57 @@ async def run_seed(sessions: async_sessionmaker[AsyncSession]) -> dict[str, dict
     }
 
 
-async def main() -> None:
+async def report(sessions: async_sessionmaker[AsyncSession]) -> dict[str, Any]:
+    """Current state of the seeded rows, read back from the DB (not the seed constants)."""
+    product_ids = [_id("product", s) for s in PRODUCTS]
+    async with sessions() as session:
+        warehouses = await session.execute(
+            text("SELECT id, name, lat, lon FROM warehouses ORDER BY name")
+        )
+        products = await session.execute(
+            text(
+                "SELECT id, sku, name, price_cents FROM products WHERE id = ANY(:ids) ORDER BY sku"
+            ),
+            {"ids": product_ids},
+        )
+        stock = await session.execute(
+            text(
+                "SELECT p.sku, w.name, s.available, s.reserved FROM stock s "
+                "JOIN products p ON p.id = s.product_id "
+                "JOIN warehouses w ON w.id = s.warehouse_id "
+                "WHERE s.product_id = ANY(:ids) ORDER BY p.sku, w.name"
+            ),
+            {"ids": product_ids},
+        )
+        return {
+            "warehouses": [
+                {"id": str(i), "name": n, "lat": lat, "lon": lon} for i, n, lat, lon in warehouses
+            ],
+            "products": [
+                {"id": str(i), "sku": s, "name": n, "price_cents": p} for i, s, n, p in products
+            ],
+            "stock": [
+                {"sku": s, "warehouse": w, "available": a, "reserved": r} for s, w, a, r in stock
+            ],
+        }
+
+
+async def main(argv: list[str] | None = None) -> None:
     from shopflow_common.db import make_engine, session_factory
 
+    ap = argparse.ArgumentParser(prog="catalog.seed_demo")
+    ap.add_argument("--json", action="store_true", help="print the seeded state as JSON")
+    args = ap.parse_args(argv)
     engine = make_engine(Settings().resolved_database_url())
     try:
-        ids = await run_seed(session_factory(engine))
+        sessions = session_factory(engine)
+        ids = await run_seed(sessions)
+        state = await report(sessions)
     finally:
         await engine.dispose()
+    if args.json:
+        print(json.dumps(state))
+        return
     for kind, mapping in ids.items():
         for name, value in mapping.items():
             print(f"{kind[:-1]} {name} {value}")

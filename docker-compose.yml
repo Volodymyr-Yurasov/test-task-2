@@ -141,8 +141,8 @@ services:
     build:
       context: .
       dockerfile: services/catalog/Dockerfile
-    # One-shot: schema migration, then idempotent demo seed (warehouses, products, stock).
-    command: ["sh", "-c", "alembic upgrade head && python -m catalog.seed_demo"]
+    # One-shot schema migration. Demo data is NOT seeded here (scripts/load_demo_data.py).
+    command: ["alembic", "upgrade", "head"]
     environment:
       OTLP_ENDPOINT: http://jaeger:4317
     depends_on:

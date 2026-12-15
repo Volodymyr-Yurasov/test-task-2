@@ -1,10 +1,14 @@
-.PHONY: keys up down logs test-unit test-int test-e2e lint contracts
+.PHONY: keys up demo down logs test-unit test-int test-e2e lint contracts
 
 keys:
 	uv run scripts/gen_keys.py
 
 up: keys
 	docker compose up -d --build --wait
+
+# Idempotent demo data (products, warehouses, stock, demo user) into the running stack
+demo:
+	uv run scripts/load_demo_data.py
 
 down:
 	docker compose down

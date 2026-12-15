@@ -42,8 +42,16 @@ async def test_seed_demo_is_idempotent(engine, settings):
                 )
             )
         ).one()
-    assert counts[0] == 3 and counts[1] == 5
+    assert counts[0] == 3 and counts[1] == len(seed_demo.PRODUCTS)
     assert counts[3] == 1  # re-seeding never overwrites existing stock
+
+    state = await seed_demo.report(sf)
+    assert {w["name"] for w in state["warehouses"]} == {"kyiv", "lviv", "odesa"}
+    assert len({(w["lat"], w["lon"]) for w in state["warehouses"]}) == 3
+    assert {p["sku"]: p["id"] for p in state["products"]} == second["products"]
+    headset = [s for s in state["stock"] if s["sku"] == "SKU-HEADSET"]
+    assert len(headset) == 3  # split across every warehouse
+    assert all(s["available"] == 1 and s["reserved"] == 0 for s in state["stock"])
 
 
 async def test_set_stock_preserves_reserved(client, tokens, engine):
