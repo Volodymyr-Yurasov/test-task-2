@@ -1,8 +1,9 @@
 """E2E failure scenarios from the spec (тестове-2.md), against the running compose stack.
 
-Each test owns one product (so a leftover from one scenario can never leak stock into
-another), resets that product's stock and runs on baseline chaos (autouse fixture), so every
-test passes alone and in any order. Run: `uv run pytest -m e2e tests/e2e`.
+Each scenario uses its own product (the two kill variants share one), resets its stock first
+(the reset waits until no live reservation holds that product, so a leftover can never leak
+stock into the next test) and runs on baseline chaos (autouse fixture), so every test passes
+alone and in any order. Opt-in: `uv run pytest -m e2e tests/e2e` (or SHOPFLOW_E2E=1).
 """
 
 from __future__ import annotations
@@ -19,8 +20,10 @@ import asyncpg
 import httpx
 import pytest
 from conftest import (
+    APP_SERVICES,
     GATEWAY,
     OUTBOX_SERVICES,
+    PAYMENTS,
     Lap,
     SetChaos,
     Span,
@@ -28,7 +31,6 @@ from conftest import (
     StockLevel,
     User,
     adocker,
-    container_id,
     db,
     db_fetch,
     db_val,
@@ -36,12 +38,15 @@ from conftest import (
     get_order,
     jaeger_search,
     jaeger_trace,
+    killed,
     new_traceparent,
     outbox_backlog,
+    payments_writer_token,
     place_order,
     prom_scalar,
     reservations_of,
     reset_stock,
+    restart_counts,
     stock_of,
     wait_for,
     wait_order_final,
@@ -231,18 +236,46 @@ async def test_authorize_500_cancels_and_releases(
 # 3. docker kill orders worker mid-saga -> the saga finishes after the restart
 
 
+# Constant provider latency (p99 == p50) of 3.5 s for the kill scenarios. Chaos latency is
+# applied twice: to the payments API call (inside the runner's 5 s HTTP timeout) and to the
+# simulated provider before it emits the callback. At >= 5 s the runner's call times out
+# first, but payments still commits the authorization and its callback carries the saga
+# forward on its own: the saga goes on to CONFIRM without ever stopping at AWAIT_AUTH, so a
+# kill "at AWAIT_AUTH" would be impossible to aim. 3.5 s keeps the call in flight for 3.5 s
+# (scenario 3b kills inside that window) and parks the saga in AWAIT_AUTH for ~3.5 s (3a).
+KILL_LATENCY_MS = 3500
+
+
+async def assert_single_effects(order_id: str, view: dict[str, object]) -> None:
+    """Exactly one reservation, one authorize, one capture; every recorded step used the
+    deterministic idempotency key `{order_id}:{step}`."""
+    order = view["order"]
+    assert isinstance(order, dict)
+    assert order["status"] == "CONFIRMED", view
+    assert [r["status"] for r in await reservations_of(order_id)] == ["committed"]
+    pay = await payment_of(order_id)
+    assert (pay["authorizes"], pay["captures"], pay["captures_done"]) == (1, 1, 1), pay
+    assert pay["status"] == "captured"
+    assert pay["captured_cents"] == pay["amount_cents"] == order["total_cents"]
+    steps = await db_fetch(
+        "orders",
+        "SELECT step, detail FROM saga_steps WHERE order_id = $1 ORDER BY id",
+        uuid.UUID(order_id),
+    )
+    keyed = [(s["step"], json.loads(s["detail"]).get("idempotency_key")) for s in steps]
+    recorded = [(step, key) for step, key in keyed if key is not None]
+    assert recorded, steps
+    assert all(key == f"{order_id}:{step}" for step, key in recorded), recorded
+
+
 async def test_kill_orders_mid_saga_resumes(
     stack: Stack, user_token: User, http: httpx.AsyncClient, set_chaos: SetChaos, lap: Lap
 ) -> None:
+    """3a: docker kill BOTH orders containers (api + worker) while the saga waits for the
+    authorization; the payments callback cannot be delivered until orders is back."""
     product = stack.products["SKU-MONITOR"]
     await reset_stock(product, 10)
-    # Constant provider latency (p99 == p50) of 3.5 s. Chaos latency applies to the payments
-    # API call AND to the simulated provider, so it must stay under the runner's 5 s HTTP
-    # timeout (5 s would time out every authorize call); the saga then sits in AWAIT_AUTH
-    # for ~3.5 s until the authorized callback.
-    await set_chaos(latency_p50_ms=3500, latency_p99_ms=3500)
-    worker = await asyncio.to_thread(container_id, "orders-worker")
-
+    await set_chaos(latency_p50_ms=KILL_LATENCY_MS, latency_p99_ms=KILL_LATENCY_MS)
     order_id = await place_order(http, user_token, [(product, 1)])
 
     async def awaiting_auth() -> bool:
@@ -250,25 +283,74 @@ async def test_kill_orders_mid_saga_resumes(
         return bool(view["saga"]["step"] == "await_auth")
 
     await wait_for(awaiting_auth, 15, interval=0.1, what="saga step AWAIT_AUTH")
-    lap("AWAIT_AUTH reached; docker kill orders-worker")
-    await adocker(["kill", worker])
-    state = (await adocker(["inspect", worker, "--format", "{{.State.Running}}"])).stdout
-    assert state.strip() == "false"
-    await asyncio.sleep(2)
-    killed_view = await get_order(http, user_token, order_id)
-    assert killed_view["order"]["status"] == "PENDING"  # nothing finished it meanwhile
-    await adocker(["start", worker])
-    lap("orders-worker started again")
+    lap("AWAIT_AUTH reached; docker kill orders-api + orders-worker")
+    async with killed("orders-api", "orders-worker"):
+        # While orders is dead the provider finishes and payments queues the "authorized"
+        # callback; it stays undelivered in payments' outbox (the webhook target is down).
+        async def callback_held() -> bool:
+            n = await db_val(
+                "payments",
+                "SELECT count(*) FROM outbox WHERE sink = 'webhook' AND published_at IS NULL "
+                "AND aggregate_id = $1",
+                uuid.UUID(order_id),
+            )
+            return int(n) == 1
+
+        await wait_for(callback_held, 20, interval=0.2, what="authorized callback held back")
+        lap("authorized callback waiting in the payments outbox")
+    lap("orders-api + orders-worker started again")
 
     view = await wait_order_final(http, user_token, order_id, timeout=120)
     lap(f"order {view['order']['status']}")
-    assert view["order"]["status"] == "CONFIRMED", view
-    assert len(await reservations_of(order_id)) == 1
-    assert [r["status"] for r in await reservations_of(order_id)] == ["committed"]
-    pay = await payment_of(order_id)
-    assert (pay["authorizes"], pay["captures"], pay["captures_done"]) == (1, 1, 1), pay
-    assert pay["status"] == "captured"
-    assert pay["captured_cents"] == pay["amount_cents"] == view["order"]["total_cents"]
+    await assert_single_effects(order_id, view)
+    assert await stock_of(product) == StockLevel(9, 0)
+
+
+async def test_kill_orders_worker_with_call_in_flight_resumes(
+    stack: Stack, user_token: User, http: httpx.AsyncClient, set_chaos: SetChaos, lap: Lap
+) -> None:
+    """3b: docker kill orders-worker while it holds the saga's lease and its authorize call
+    is in flight. Payments completes the orphaned call; after the dead owner's 60 s lease
+    expires the restarted worker re-runs AUTHORIZE with the same idempotency key and gets the
+    stored result: one authorization, one capture, one reservation."""
+    product = stack.products["SKU-MONITOR"]
+    await reset_stock(product, 10)
+    await set_chaos(latency_p50_ms=KILL_LATENCY_MS, latency_p99_ms=KILL_LATENCY_MS)
+    order_id = await place_order(http, user_token, [(product, 1)])
+    oid = uuid.UUID(order_id)
+
+    async def authorize_leased() -> asyncpg.Record | None:
+        rows = await db_fetch(
+            "orders", "SELECT step, lease_owner FROM sagas WHERE order_id = $1", oid
+        )
+        ok = rows and rows[0]["step"] == "authorize" and rows[0]["lease_owner"] is not None
+        return rows[0] if ok else None
+
+    claimed = await wait_for(authorize_leased, 15, interval=0.05, what="AUTHORIZE under lease")
+    await asyncio.sleep(0.5)  # well inside the 3.5 s the payments call takes
+    lap(f"AUTHORIZE in flight under lease {claimed['lease_owner']}; docker kill orders-worker")
+    async with killed("orders-worker"):
+        (saga,) = await db_fetch(
+            "orders", "SELECT step, lease_owner, lease_until FROM sagas WHERE order_id = $1", oid
+        )
+        assert saga["step"] == "authorize" and saga["lease_owner"] == claimed["lease_owner"]
+        # The downstream call succeeds although nobody is left to record its result.
+        await wait_for(
+            lambda: db_val("payments", "SELECT count(*) FROM payments WHERE order_id = $1", oid),
+            15,
+            interval=0.2,
+            what="payments completing the orphaned authorize",
+        )
+        lap("payments authorized the orphaned call; worker still dead")
+    lap("orders-worker started again (the dead owner's lease must expire first)")
+
+    view = await wait_order_final(http, user_token, order_id, timeout=150)
+    lap(f"order {view['order']['status']}")
+    await assert_single_effects(order_id, view)
+    (after,) = await db_fetch(
+        "orders", "SELECT lease_owner, lease_until FROM sagas WHERE order_id = $1", oid
+    )
+    assert after["lease_owner"] is None  # released by the worker that finished it
     assert await stock_of(product) == StockLevel(9, 0)
 
 
@@ -282,15 +364,44 @@ async def test_broker_restart_no_event_lost(
     product = stack.products["SKU-CABLE"]
     await reset_stock(product, 100)
     await wait_backlog_and_dlq_empty(60)
+    restarts = await asyncio.to_thread(restart_counts, APP_SERVICES)
+
+    # An order confirmed (and notified) BEFORE the outage: it gets refunded during it.
+    refunded = await place_order(http, user_token, [(product, 1)])
+    view = await wait_order_final(http, user_token, refunded, timeout=FINISH_S)
+    assert view["order"]["status"] == "CONFIRMED", view
+    await wait_for(
+        lambda: _has(notifications_of(refunded), "order_confirmed"), 30, what="first notification"
+    )
 
     await adocker(["compose", "stop", "rabbitmq"], timeout=120)
     lap("rabbitmq stopped")
     try:
+        # A refund while the broker is down queues a payment.refunded AMQP row in payments'
+        # outbox, AHEAD of every payment callback (webhook) the next orders produce.
+        pay = await payment_of(refunded)
+        r = await http.post(
+            f"{PAYMENTS}/payments/{pay['id']}/refund",
+            json={"amount_cents": 900},
+            headers={
+                "Authorization": f"Bearer {await asyncio.to_thread(payments_writer_token)}",
+                "Idempotency-Key": f"e2e-refund-{refunded}",
+            },
+        )
+        assert r.status_code == 200, r.text
+        stuck_refund = (
+            "SELECT count(*) FROM outbox WHERE sink = 'amqp' AND published_at IS NULL "
+            "AND aggregate_id = $1"
+        )
+        assert await db_val("payments", stuck_refund, uuid.UUID(refunded)) == 1
+
         order_ids = [await place_order(http, user_token, [(product, 1)]) for _ in range(5)]
-        # Sagas talk HTTP only, so they finish without the broker ...
+        # Sagas talk HTTP only, so they finish without the broker, and the queued refund
+        # event does not hold back their payment callbacks (one outbox lane per sink) ...
         views = [await wait_order_final(http, user_token, o, timeout=60) for o in order_ids]
         assert [v["order"]["status"] for v in views] == ["CONFIRMED"] * 5, views
-        lap("5 orders CONFIRMED with the broker down")
+        lap("5 orders CONFIRMED with the broker down and a refund event queued")
+        assert await db_val("payments", stuck_refund, uuid.UUID(refunded)) == 1
         # ... while their events wait in the orders outbox (created + confirmed per order).
         pending = await db_val(
             "orders",
@@ -306,11 +417,17 @@ async def test_broker_restart_no_event_lost(
 
     async def all_notified() -> bool:
         got = [await notifications_of(o) for o in order_ids]
-        return all(n == ["order_confirmed"] for n in got)
+        refund = await notifications_of(refunded)
+        return all(n == ["order_confirmed"] for n in got) and refund == [
+            "order_confirmed",
+            "payment_refunded",
+        ]
 
-    await wait_for(all_notified, 120, interval=1, what="5 order_confirmed notifications")
-    lap("5 notifications")
+    await wait_for(all_notified, 120, interval=1, what="5 confirmed + 1 refund notification")
+    lap("5 confirmed notifications + the refund notification")
     await wait_backlog_and_dlq_empty(60)
+    # The consumers and relays recovered in-process: no container was restarted by Docker.
+    assert await asyncio.to_thread(restart_counts, APP_SERVICES) == restarts
     published = await db_val(
         "orders",
         "SELECT count(*) FROM outbox WHERE published_at IS NOT NULL AND NOT failed "
@@ -324,7 +441,10 @@ async def test_broker_restart_no_event_lost(
         [uuid.UUID(o) for o in order_ids],
     )
     assert sorted(str(r["order_id"]) for r in rows) == sorted(order_ids)  # exactly one each
-    assert await stock_of(product) == StockLevel(95, 0)
+    assert await stock_of(product) == StockLevel(94, 0)  # a refund returns money, not stock
+    pay = await payment_of(refunded)
+    # 900 is the whole 1-cable order: a full refund.
+    assert (pay["status"], pay["captured_cents"], pay["refunded_cents"]) == ("refunded", 900, 900)
 
 
 # ---------------------------------------------------------------------------------------
@@ -477,3 +597,8 @@ async def test_200_parallel_orders_stock_50(stack: Stack, load_user: User, lap: 
         ids,
     )
     assert captured == 50
+    # Orders cancelled at RESERVE never reached payments: exactly 50 payment rows exist.
+    assert (
+        await db_val("payments", "SELECT count(*) FROM payments WHERE order_id = ANY($1)", ids)
+        == 50
+    )
