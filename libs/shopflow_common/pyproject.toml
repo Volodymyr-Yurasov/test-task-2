@@ -5,6 +5,7 @@ description = "Shared internal library for ShopFlow services"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.115",
+    "uvicorn>=0.32",
     "pydantic>=2.9",
     "pydantic-settings>=2.6",
     "sqlalchemy[asyncio]>=2.0",

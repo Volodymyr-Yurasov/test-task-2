@@ -1,0 +1,48 @@
+import asyncio
+import signal
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from shopflow_common import metrics
+from shopflow_common.worker_http import worker_app, worker_server
+
+pytestmark = pytest.mark.unit
+
+
+async def ok() -> None:
+    return None
+
+
+async def broken() -> None:
+    raise ConnectionError("broker down")
+
+
+def test_worker_app_serves_metrics_and_health() -> None:
+    metrics.OUTBOX_BACKLOG.labels(service="worker-test").set(7)
+    client = TestClient(worker_app({"db": ok, "broker": broken}))
+    assert client.get("/health/live").json() == {"status": "ok"}
+    ready = client.get("/health/ready")
+    assert ready.status_code == 503
+    assert ready.json()["failed"] == ["broker"]
+    body = client.get("/metrics").text
+    assert 'outbox_backlog{service="worker-test"} 7.0' in body
+
+
+async def test_worker_server_serves_over_http_and_keeps_signal_handlers() -> None:
+    before = signal.getsignal(signal.SIGINT)
+    server = worker_server({"db": ok}, port=0, host="127.0.0.1")
+    task = asyncio.create_task(server.serve())
+    try:
+        async with asyncio.timeout(5):
+            while not server.started:  # noqa: ASYNC110 - uvicorn exposes only a flag
+                await asyncio.sleep(0.01)
+        # The worker owns SIGTERM/SIGINT: uvicorn must not replace the handlers.
+        assert signal.getsignal(signal.SIGINT) is before
+        port = server.servers[0].sockets[0].getsockname()[1]
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as http:
+            assert (await http.get("/health/ready")).status_code == 200
+            assert (await http.get("/metrics")).status_code == 200
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, 5)

@@ -23,3 +23,5 @@ class BaseServiceSettings(BaseSettings):
     redis_url: str = ""
     otlp_endpoint: str = "http://jaeger:4317"
     jwks_url: str = ""
+    # Worker processes serve /health/* and /metrics on this port (see worker_http).
+    worker_http_port: int = 9100

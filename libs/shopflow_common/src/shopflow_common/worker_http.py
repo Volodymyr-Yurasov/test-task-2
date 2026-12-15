@@ -1,0 +1,48 @@
+"""HTTP side channel for worker processes: /health/live, /health/ready and /metrics.
+
+Workers (outbox relay, consumers, saga runner, sweepers) have no public API, but they own
+most of the interesting metrics (outbox backlog, saga results, DLQ depth) and need a
+readiness probe like any API process. This serves both on a separate port from inside the
+worker's own event loop, so the metrics are the worker process's registry.
+"""
+
+import contextlib
+from collections.abc import Generator
+
+import uvicorn
+from fastapi import FastAPI
+
+from shopflow_common.health import Check, health_router
+from shopflow_common.metrics import metrics_router
+
+
+def worker_app(checks: dict[str, Check]) -> FastAPI:
+    app = FastAPI(title="worker", docs_url=None, redoc_url=None, openapi_url=None)
+    app.include_router(health_router(checks))
+    app.include_router(metrics_router())
+    return app
+
+
+class _WorkerServer(uvicorn.Server):
+    """uvicorn without its signal handling: the worker owns SIGTERM/SIGINT and its shutdown."""
+
+    @contextlib.contextmanager
+    def capture_signals(self) -> Generator[None]:
+        yield
+
+
+def worker_server(checks: dict[str, Check], port: int, host: str = "0.0.0.0") -> uvicorn.Server:
+    config = uvicorn.Config(
+        worker_app(checks),
+        host=host,
+        port=port,
+        lifespan="off",
+        access_log=False,
+        log_config=None,  # keep the service's structlog configuration
+    )
+    return _WorkerServer(config)
+
+
+async def serve_worker_http(checks: dict[str, Check], port: int, host: str = "0.0.0.0") -> None:
+    """Serve until cancelled (run it as one of the worker's tasks)."""
+    await worker_server(checks, port, host).serve()
