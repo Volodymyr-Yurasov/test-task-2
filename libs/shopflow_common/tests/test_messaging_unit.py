@@ -125,3 +125,12 @@ def test_replay_headers_strip_retry_and_death_info() -> None:
     }
     assert replay_headers(headers) == {"traceparent": "00-x"}
     assert "x-retry-count" in headers  # input not mutated
+
+
+def test_dlq_cli_builds_url_from_the_service_broker_secret(tmp_path, monkeypatch) -> None:
+    from shopflow_common.messaging.dlq_cli import secret_amqp_url
+
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
+    assert secret_amqp_url("notifications") is None  # no secret mounted: caller must pass a URL
+    (tmp_path / "rabbit_notifications_password").write_text("p@ss/word\n")
+    assert secret_amqp_url("notifications") == ("amqp://notifications:p%40ss%2Fword@rabbitmq:5672/")
