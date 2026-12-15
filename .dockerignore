@@ -9,3 +9,4 @@ infra/secrets
 **/tests
 tests
 docs
+.env

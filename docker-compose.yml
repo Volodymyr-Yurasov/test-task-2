@@ -1,5 +1,17 @@
 name: shopflow
 
+# Payments chaos baseline (see .env.example); read by payments-api and payments-worker.
+# payments-api writes it to the shared chaos row on every start; PUT /admin/chaos
+# overrides it until the next payments-api start.
+x-payments-chaos: &payments-chaos
+  CHAOS_LATENCY_P50_MS: ${CHAOS_LATENCY_P50_MS:-0}
+  CHAOS_LATENCY_P99_MS: ${CHAOS_LATENCY_P99_MS:-0}
+  CHAOS_ERROR_RATE: ${CHAOS_ERROR_RATE:-0}
+  CHAOS_TIMEOUT_RATE: ${CHAOS_TIMEOUT_RATE:-0}
+  CHAOS_DUPLICATE_CALLBACK_RATE: ${CHAOS_DUPLICATE_CALLBACK_RATE:-0}
+  CHAOS_FAIL_AUTHORIZE: ${CHAOS_FAIL_AUTHORIZE:-false}
+  CHAOS_CACHE_TTL_SECONDS: ${CHAOS_CACHE_TTL_SECONDS:-1}
+
 services:
   postgres:
     restart: unless-stopped
@@ -258,6 +270,8 @@ services:
       context: .
       dockerfile: services/payments/Dockerfile
     environment:
+      <<: *payments-chaos
+      TIMEOUT_HANG_SECONDS: ${TIMEOUT_HANG_SECONDS:-60}
       OTLP_ENDPOINT: http://jaeger:4317
       JWKS_URL: http://identity-api:8000/.well-known/jwks.json
     depends_on:
@@ -295,6 +309,7 @@ services:
       dockerfile: services/payments/Dockerfile
     command: ["python", "-m", "payments.worker"]
     environment:
+      <<: *payments-chaos
       OTLP_ENDPOINT: http://jaeger:4317
       TOKEN_URL: http://identity-api:8000/oauth/token
       ORDERS_CALLBACK_URL: http://orders-api:8000/internal/payments/callback
@@ -437,6 +452,10 @@ services:
       ORDERS_URL: http://orders-api:8000
       CATALOG_URL: http://catalog-api:8000
       PAYMENTS_URL: http://payments-api:8000
+      # Rate limits per user (per IP when anonymous) per window; see .env.example.
+      RATE_LIMIT_ALL: ${RATE_LIMIT_ALL:-100}
+      RATE_LIMIT_POST_ORDERS: ${RATE_LIMIT_POST_ORDERS:-10}
+      RATE_WINDOW_SECONDS: ${RATE_WINDOW_SECONDS:-60}
     depends_on:
       redis:
         condition: service_healthy
