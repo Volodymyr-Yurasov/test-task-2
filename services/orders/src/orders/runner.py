@@ -51,6 +51,15 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def saga_parent_context(traceparent: str | None) -> Context:
+    """Parent context of a saga step span: the stored trace, else a fresh root.
+
+    Always built on an empty context, so a step never inherits the caller's span or an
+    ``untraced()`` suppression (e.g. a claim loop), even when no traceparent was stored.
+    """
+    return stored_context({"traceparent": traceparent} if traceparent else None)
+
+
 _CLAIM = text(
     "UPDATE sagas SET lease_until = :lease_until, lease_owner = :me "
     "WHERE order_id IN ("
@@ -146,9 +155,7 @@ class SagaRunner:
         with untraced():  # only finds the stored traceparent; the step itself is traced below
             row, order = await self._load(order_id)
         state = load_state(row.state)
-        parent: Context | None = (
-            stored_context({"traceparent": row.traceparent}) if row.traceparent else None
-        )
+        parent = saga_parent_context(row.traceparent)
         with tracer.start_as_current_span(f"saga {state.step.value}", context=parent) as span:
             span.set_attribute("order.id", str(order_id))
             span.set_attribute("saga.step", state.step.value)

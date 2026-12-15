@@ -5,6 +5,9 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from opentelemetry import context as otel_context
+from opentelemetry import trace
+from opentelemetry.instrumentation.utils import is_instrumentation_enabled
 from orders.domain.saga import (
     FailureReason,
     SagaState,
@@ -14,8 +17,10 @@ from orders.domain.saga import (
     command_for,
     start_saga,
 )
+from orders.runner import saga_parent_context
 from orders.saga_store import _outcome, deadline_due, dump_state, load_state
 from orders.steps import _failure
+from shopflow_common.telemetry import untraced
 
 pytestmark = pytest.mark.unit
 
@@ -100,6 +105,30 @@ def test_failure_reasons() -> None:
     declined = _failure(Step.AUTHORIZE, _resp(422))
     assert declined.reason == FailureReason.PAYMENT_DECLINED
     assert _failure(Step.COMMIT, _resp(409, {"detail": "reservation_expired"})).reason is None
+
+
+@pytest.mark.parametrize("traceparent", [None, ""])
+def test_saga_parent_without_traceparent_escapes_untraced(traceparent: str | None) -> None:
+    with untraced():
+        token = otel_context.attach(saga_parent_context(traceparent))
+        try:
+            assert is_instrumentation_enabled()
+            assert not trace.get_current_span().get_span_context().is_valid  # a fresh root
+        finally:
+            otel_context.detach(token)
+
+
+def test_saga_parent_resumes_the_stored_trace() -> None:
+    trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    with untraced():
+        ctx = saga_parent_context(f"00-{trace_id}-00f067aa0ba902b7-01")
+        token = otel_context.attach(ctx)
+        try:
+            assert is_instrumentation_enabled()
+            span = trace.get_current_span().get_span_context()
+            assert format(span.trace_id, "032x") == trace_id
+        finally:
+            otel_context.detach(token)
 
 
 def test_outcome_skipped_only_for_permanent_compensation_refusals() -> None:
