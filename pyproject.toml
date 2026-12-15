@@ -32,6 +32,9 @@ select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
 [tool.ruff.lint.per-file-ignores]
 "**/alembic/versions/*" = ["E501"]
+# e2e pollers take a `timeout` on purpose: on expiry they report the last observed state,
+# which asyncio.timeout() cannot.
+"tests/e2e/*" = ["ASYNC109"]
 
 [tool.mypy]
 python_version = "3.12"
