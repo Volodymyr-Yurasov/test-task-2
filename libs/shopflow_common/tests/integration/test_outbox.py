@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import aio_pika
 import pytest
 import pytest_asyncio
+import structlog
 from opentelemetry import context as otel_context
 from opentelemetry.instrumentation.aio_pika import AioPikaInstrumentor
 from opentelemetry.sdk.trace import TracerProvider
@@ -342,6 +343,38 @@ async def test_hanging_sink_does_not_delay_another_sink_in_run(session_maker: SM
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        await relay.close()
+
+
+async def test_rows_for_a_sink_without_a_lane_are_reported_once(session_maker: SM) -> None:
+    """A row whose sink no lane serves is never sent; it must not go unnoticed: it stays in
+    the backlog gauge and the relay warns once per such sink name (not on every poll)."""
+    await _add(session_maker)  # amqp
+    await _add(session_maker, sink="sms")
+    await _add(session_maker, sink="sms")
+    amqp, webhook = _Stub(permanent_for=None), _Stub(permanent_for=None)
+    relay = OutboxRelay({"amqp": amqp, "webhook": webhook}, session_maker, service="payments")
+    try:
+        with structlog.testing.capture_logs() as logs:
+            assert await relay.run_once() == 1
+            assert await relay.run_once() == 0
+            await _add(session_maker, sink="sms")
+            assert await relay.run_once() == 0
+        warnings = [e for e in logs if e["event"] == "outbox_rows_without_sink"]
+        assert warnings == [
+            {
+                "event": "outbox_rows_without_sink",
+                "log_level": "warning",
+                "service": "payments",
+                "sink": "sms",
+                "rows": 2,
+                "known_sinks": ["amqp", "webhook"],
+            }
+        ]
+        assert len(amqp.sent) == 1 and webhook.sent == []
+        assert await _unpublished(session_maker) == {"sms": 3}
+        assert metrics.OUTBOX_BACKLOG.labels(service="payments")._value.get() == 3
+    finally:
         await relay.close()
 
 

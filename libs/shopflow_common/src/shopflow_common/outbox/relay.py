@@ -9,6 +9,16 @@ That loses no ordering guarantee: `aggregate_seq` is counted per (aggregate_id, 
 `add_event`, and every receiver reads exactly one sink's stream (AMQP consumers track their
 position per (producer, aggregate); the webhook receiver deduplicates by callback id), so
 nothing depends on the relative order of two sinks' rows.
+
+Upgrade note: the per-sink lanes changed the leader lock keys (0889081): one lock per service
+(`lock_key("payments")`) became one per lane (`lock_key("payments:amqp")`,
+`lock_key("payments:webhook")`; likewise orders and catalog). During a rolling upgrade an old
+relay and a new one therefore hold different locks and may both publish for a short while.
+That is safe: delivery is at-least-once anyway, and consumers absorb the duplicates (inbox
+dedup by message id, parking by aggregate_seq, `processed_callbacks` for webhooks).
+
+A row whose `sink` has no lane in this relay is never sent. It still counts in the backlog
+gauge, and the relay logs `outbox_rows_without_sink` once per such sink name.
 """
 
 import asyncio
@@ -35,8 +45,9 @@ _SELECT = text(
     "created_at FROM outbox WHERE published_at IS NULL AND sink = :sink ORDER BY id LIMIT :limit"
 )
 _MARK = text("UPDATE outbox SET published_at = now(), failed = :failed WHERE id = :id")
-# Service-wide (all sinks): the outbox_backlog{service} gauge keeps its meaning.
-_BACKLOG = text("SELECT count(*) FROM outbox WHERE published_at IS NULL")
+# Per sink; summed, the outbox_backlog{service} gauge stays service-wide (all sinks). Per sink
+# so that rows for a sink this relay has no lane for are noticed.
+_BACKLOG = text("SELECT sink, count(*) FROM outbox WHERE published_at IS NULL GROUP BY sink")
 
 
 def lock_key(name: str) -> int:
@@ -78,6 +89,8 @@ class _Lane:
         service: str,
         batch: int,
         poll_interval: float,
+        known_sinks: frozenset[str],
+        warned_sinks: set[str],
     ) -> None:
         self.name = name
         self._sink = sink
@@ -85,6 +98,9 @@ class _Lane:
         self._service = service
         self._batch = batch
         self._poll = poll_interval
+        self._known = known_sinks
+        # Shared by all lanes of one relay: each unroutable sink name is reported once.
+        self._warned = warned_sinks
         self._key = lock_key(f"{service}:{name}")
         self._lock_conn: AsyncConnection | None = None
         self._failures = 0
@@ -142,6 +158,17 @@ class _Lane:
                 pass
         await self._drop_lock_conn()
 
+    def _report_unroutable(self, pending: dict[str, int]) -> None:
+        for sink in sorted(pending.keys() - self._known - self._warned):
+            self._warned.add(sink)
+            log.warning(
+                "outbox_rows_without_sink",
+                service=self._service,
+                sink=sink,
+                rows=pending[sink],
+                known_sinks=sorted(self._known),
+            )
+
     async def run_once(self) -> int:
         """Publish one batch of this sink's rows if leader. Returns the number published."""
         # Polling and bookkeeping are untraced (an idle relay polls 5x/s); each send runs
@@ -156,8 +183,9 @@ class _Lane:
                 return 0
             published = 0
             async with self._sf() as session:
-                backlog = (await session.execute(_BACKLOG)).scalar_one()
-                metrics.OUTBOX_BACKLOG.labels(service=self._service).set(backlog)
+                pending = {sink: n for sink, n in (await session.execute(_BACKLOG)).all()}
+                metrics.OUTBOX_BACKLOG.labels(service=self._service).set(sum(pending.values()))
+                self._report_unroutable(pending)
                 rows = (
                     (await session.execute(_SELECT, {"sink": self.name, "limit": self._batch}))
                     .mappings()
@@ -225,6 +253,7 @@ class OutboxRelay:
     ) -> None:
         if not sinks:
             raise ValueError("OutboxRelay needs at least one sink")
+        known, warned = frozenset(sinks), set[str]()
         self._lanes = [
             _Lane(
                 name,
@@ -233,6 +262,8 @@ class OutboxRelay:
                 service=service,
                 batch=batch,
                 poll_interval=poll_interval,
+                known_sinks=known,
+                warned_sinks=warned,
             )
             for name, sink in sinks.items()
         ]
