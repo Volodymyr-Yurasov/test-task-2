@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from aiormq.exceptions import AMQPConnectionError, ChannelClosed
@@ -127,7 +128,9 @@ def test_replay_headers_strip_retry_and_death_info() -> None:
     assert "x-retry-count" in headers  # input not mutated
 
 
-def test_dlq_cli_builds_url_from_the_service_broker_secret(tmp_path, monkeypatch) -> None:
+def test_dlq_cli_builds_url_from_the_service_broker_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from shopflow_common.messaging.dlq_cli import secret_amqp_url
 
     monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
