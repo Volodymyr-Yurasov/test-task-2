@@ -216,6 +216,11 @@ services:
 
   catalog-worker:
     restart: unless-stopped
+    # tini as PID 1: a SIGTERM that lands before supervise() installs its handlers still
+    # stops the worker (a bare Python PID 1 ignores it). Not on the api services: uvicorn
+    # installs its handlers before importing the app and re-raises SIGTERM after a graceful
+    # shutdown, which under tini would turn every clean `docker stop` into exit 143.
+    init: true
     build:
       context: .
       dockerfile: services/catalog/Dockerfile
@@ -304,6 +309,11 @@ services:
 
   payments-worker:
     restart: unless-stopped
+    # tini as PID 1: a SIGTERM that lands before supervise() installs its handlers still
+    # stops the worker (a bare Python PID 1 ignores it). Not on the api services: uvicorn
+    # installs its handlers before importing the app and re-raises SIGTERM after a graceful
+    # shutdown, which under tini would turn every clean `docker stop` into exit 143.
+    init: true
     build:
       context: .
       dockerfile: services/payments/Dockerfile
@@ -400,6 +410,11 @@ services:
 
   orders-worker:
     restart: unless-stopped
+    # tini as PID 1: a SIGTERM that lands before supervise() installs its handlers still
+    # stops the worker (a bare Python PID 1 ignores it). Not on the api services: uvicorn
+    # installs its handlers before importing the app and re-raises SIGTERM after a graceful
+    # shutdown, which under tini would turn every clean `docker stop` into exit 143.
+    init: true
     build:
       context: .
       dockerfile: services/orders/Dockerfile
@@ -504,6 +519,11 @@ services:
 
   notifications-worker:
     restart: unless-stopped
+    # tini as PID 1: a SIGTERM that lands before supervise() installs its handlers still
+    # stops the worker (a bare Python PID 1 ignores it). Not on the api services: uvicorn
+    # installs its handlers before importing the app and re-raises SIGTERM after a graceful
+    # shutdown, which under tini would turn every clean `docker stop` into exit 143.
+    init: true
     build:
       context: .
       dockerfile: services/notifications/Dockerfile
