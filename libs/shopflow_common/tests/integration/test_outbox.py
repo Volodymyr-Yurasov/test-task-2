@@ -6,7 +6,12 @@ from datetime import UTC, datetime
 import aio_pika
 import pytest
 import pytest_asyncio
+from opentelemetry import context as otel_context
+from opentelemetry.instrumentation.aio_pika import AioPikaInstrumentor
 from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind
 from rabbit_support import EXCHANGE, Rabbit
 from shopflow_common import metrics
 from shopflow_common.events.orders import OrderCancelledV1
@@ -17,6 +22,7 @@ from shopflow_common.outbox import (
     PermanentDeliveryError,
     add_event,
 )
+from shopflow_common.telemetry import stored_context
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -342,3 +348,50 @@ async def test_relay_survives_db_errors_in_loop(
         await asyncio.gather(task, return_exceptions=True)
         await relay.close()
         await admin.dispose()
+
+
+async def test_relayed_amqp_message_is_a_child_of_the_stored_trace(
+    session_maker: SM, rabbit: Rabbit, queue: aio_pika.abc.AbstractQueue
+) -> None:
+    """Real aio-pika instrumentation: the published traceparent continues the stored trace."""
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    instrumentor = AioPikaInstrumentor()  # type: ignore[no-untyped-call]
+    was_instrumented = instrumentor.is_instrumented_by_opentelemetry
+    if was_instrumented:
+        instrumentor.uninstrument()
+    instrumentor.instrument(tracer_provider=provider)
+    try:
+        stored_trace, stored_span = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
+        token = otel_context.attach(
+            stored_context({"traceparent": f"00-{stored_trace}-{stored_span}-01"})
+        )
+        try:
+            await _add(session_maker)  # add_event stores the request's traceparent
+        finally:
+            otel_context.detach(token)
+        relay = _relay(session_maker, rabbit)
+        try:
+            assert await relay.run_once() == 1
+        finally:
+            await relay.close()
+        message = None
+        for _ in range(100):
+            message = await queue.get(fail=False, no_ack=True)
+            if message is not None:
+                break
+            await asyncio.sleep(0.1)
+        assert message is not None
+        header = message.headers["traceparent"]
+        header = header.decode() if isinstance(header, bytes) else str(header)
+        _, trace_id, span_id, _ = header.split("-")
+        assert trace_id == stored_trace
+        assert span_id != stored_span  # a new publish span, not the stored header passed through
+        (send,) = [s for s in exporter.get_finished_spans() if s.kind == SpanKind.PRODUCER]
+        assert format(send.context.span_id, "016x") == span_id
+        assert send.parent is not None and format(send.parent.span_id, "016x") == stored_span
+    finally:
+        instrumentor.uninstrument()
+        if was_instrumented:
+            instrumentor.instrument()

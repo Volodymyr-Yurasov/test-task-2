@@ -107,3 +107,30 @@ async def test_no_duplicate_when_rate_zero_or_failure() -> None:
     with pytest.raises(Exception):  # noqa: B017
         await sink.send(row())
     assert len(seen) == 1
+
+
+async def test_relayed_webhook_post_is_a_child_of_the_stored_trace() -> None:
+    """Real httpx instrumentation: the POST's traceparent continues the stored trace."""
+    from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from shopflow_common.outbox.relay import deliver
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    sink, seen = make()
+    HTTPXClientInstrumentor.instrument_client(sink._http, tracer_provider=provider)
+    r = row()
+    stored_trace, stored_span = r.headers["traceparent"].split("-")[1:3]
+
+    await deliver(sink, r)
+
+    _, trace_id, span_id, _ = seen[0].headers["traceparent"].split("-")
+    assert trace_id == stored_trace
+    assert span_id != stored_span  # a new client span, not the stored header passed through
+    (client_span,) = exporter.get_finished_spans()
+    assert format(client_span.context.span_id, "016x") == span_id
+    assert client_span.parent is not None
+    assert format(client_span.parent.span_id, "016x") == stored_span
