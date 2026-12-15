@@ -8,7 +8,9 @@ COPY pyproject.toml uv.lock ./
 COPY libs ./libs
 COPY services ./services
 # The uv cache mount keeps rebuilds fast (any source change invalidates the sync layer).
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev --no-editable --package notifications
+# sharing=locked: compose builds the images in parallel; one sync at a time on the shared
+# cache mount (concurrent ones were seen failing transiently with `uv sync --locked`).
+RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked uv sync --locked --no-dev --no-editable --package notifications
 
 FROM python:3.12-slim AS runtime
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
