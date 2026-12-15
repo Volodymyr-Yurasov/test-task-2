@@ -2,6 +2,7 @@ name: shopflow
 
 services:
   postgres:
+    restart: unless-stopped
     image: postgres:16
     environment:
       POSTGRES_USER: postgres
@@ -25,6 +26,7 @@ services:
       retries: 20
 
   rabbitmq:
+    restart: unless-stopped
     image: rabbitmq:3.13-management
     volumes:
       - rabbitmq-data:/var/lib/rabbitmq
@@ -42,6 +44,7 @@ services:
       start_period: 20s
 
   redis:
+    restart: unless-stopped
     image: redis:7
     volumes:
       - redis-data:/data
@@ -54,6 +57,7 @@ services:
       retries: 20
 
   jaeger:
+    restart: unless-stopped
     image: jaegertracing/all-in-one:1.62.0
     environment:
       COLLECTOR_OTLP_ENABLED: "true"
@@ -68,6 +72,7 @@ services:
       retries: 20
 
   prometheus:
+    restart: unless-stopped
     image: prom/prometheus:v2.55.1
     volumes:
       - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
@@ -108,6 +113,7 @@ services:
       - client_ops_secret
 
   identity-api:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/identity/Dockerfile
@@ -159,6 +165,7 @@ services:
       - db_catalog_password
 
   catalog-api:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/catalog/Dockerfile
@@ -194,6 +201,7 @@ services:
       start_period: 5s
 
   catalog-worker:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/catalog/Dockerfile
@@ -243,6 +251,7 @@ services:
       - db_payments_password
 
   payments-api:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/payments/Dockerfile
@@ -278,6 +287,7 @@ services:
       start_period: 5s
 
   payments-worker:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/payments/Dockerfile
@@ -331,6 +341,7 @@ services:
       - db_orders_password
 
   orders-api:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/orders/Dockerfile
@@ -371,6 +382,7 @@ services:
       start_period: 5s
 
   orders-worker:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/orders/Dockerfile
@@ -408,6 +420,7 @@ services:
       - client_orders_secret
 
   gateway-api:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/gateway/Dockerfile
@@ -469,6 +482,7 @@ services:
       - db_notifications_password
 
   notifications-worker:
+    restart: unless-stopped
     build:
       context: .
       dockerfile: services/notifications/Dockerfile

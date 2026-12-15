@@ -5,7 +5,7 @@ Run with: python -m catalog.worker
 
 import asyncio
 import contextlib
-import signal
+import sys
 from datetime import timedelta
 from uuid import UUID
 
@@ -15,6 +15,7 @@ from shopflow_common.health import amqp_check, db_check
 from shopflow_common.idempotency import IdempotencyStore
 from shopflow_common.logging import configure_logging
 from shopflow_common.outbox import AmqpSink, OutboxRelay
+from shopflow_common.supervisor import supervise
 from shopflow_common.telemetry import setup_telemetry
 from shopflow_common.worker_http import serve_worker_http
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -67,7 +68,8 @@ async def prune_loop(
         await asyncio.sleep(interval)
 
 
-async def main(settings: Settings | None = None) -> None:
+async def main(settings: Settings | None = None) -> int:
+    """Run until SIGTERM/SIGINT; returns the exit code (1 if a task died)."""
     settings = settings or Settings()
     configure_logging(settings.service_name)
     engine = make_engine(settings.resolved_database_url())
@@ -77,46 +79,31 @@ async def main(settings: Settings | None = None) -> None:
     sink = AmqpSink(settings.resolved_amqp_url(), service=settings.service_name)
     relay = OutboxRelay({"amqp": sink}, sessions, service=settings.service_name)
 
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop.set)
-
-    tasks = [
-        asyncio.create_task(
-            serve_worker_http(
+    log.info("catalog_worker_started")
+    code = await supervise(
+        {
+            "worker-http": serve_worker_http(
                 {"db": db_check(engine), "broker": amqp_check(settings.resolved_amqp_url())},
                 settings.worker_http_port,
             ),
-            name="worker-http",
-        ),
-        asyncio.create_task(relay.run(), name="outbox-relay"),
-        asyncio.create_task(
-            sweeper_loop(sessions, settings.sweep_interval_seconds, settings.sweep_batch_size),
-            name="expiry-sweeper",
-        ),
-        asyncio.create_task(
-            prune_loop(
+            "outbox-relay": relay.run(),
+            "expiry-sweeper": sweeper_loop(
+                sessions, settings.sweep_interval_seconds, settings.sweep_batch_size
+            ),
+            "idempotency-prune": prune_loop(
                 sessions,
                 settings.idempotency_prune_interval_seconds,
                 settings.idempotency_retention_hours,
             ),
-            name="idempotency-prune",
-        ),
-    ]
-    log.info("catalog_worker_started")
-    stopper = asyncio.create_task(stop.wait())
-    await asyncio.wait([*tasks, stopper], return_when=asyncio.FIRST_COMPLETED)
-    log.info("catalog_worker_stopping")
-    for t in tasks:
-        t.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    stopper.cancel()
+        },
+        service=settings.service_name,
+    )
     with contextlib.suppress(Exception):
         await sink.close()
     await engine.dispose()
-    log.info("catalog_worker_stopped")
+    log.info("catalog_worker_stopped", exit_code=code)
+    return code
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))
