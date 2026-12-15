@@ -92,6 +92,9 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp
     secrets:
       - db_identity_password
       - jwt_kek
@@ -149,6 +152,9 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp
     secrets:
       - db_catalog_password
 
@@ -230,6 +236,9 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp
     secrets:
       - db_payments_password
 
@@ -315,6 +324,9 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp
     secrets:
       - db_orders_password
 
@@ -450,6 +462,9 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+    read_only: true
+    tmpfs:
+      - /tmp
     secrets:
       - db_notifications_password
 
