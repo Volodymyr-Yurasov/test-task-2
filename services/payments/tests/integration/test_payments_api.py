@@ -122,11 +122,25 @@ async def test_processor_emits_signed_callback_row(client, tokens, app, engine):
 async def test_callback_row_continues_the_trace_of_the_queuing_request(client, tokens, app, engine):
     # The saga step calls authorize inside its trace; the processor runs much later, outside
     # any request, and must emit the callback row in that same trace (spec: one saga trace).
+    # The context travels both ways a real call carries it: attached in-process, and as the
+    # traceparent header the orders runner's instrumented httpx client sends. Header-only
+    # server instrumentation (FastAPI's native telemetry, live whenever an earlier test in
+    # the process installed an SDK tracer provider) would otherwise open a new root trace.
     trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
-    ctx = propagate.extract({"traceparent": f"00-{trace_id}-00f067aa0ba902b7-01"})
+    traceparent = f"00-{trace_id}-00f067aa0ba902b7-01"
+    ctx = propagate.extract({"traceparent": traceparent})
     token = otel_context.attach(ctx)
     try:
-        assert (await authorize(client, tokens)).status_code == 202
+        r = await client.post(
+            "/payments/authorize",
+            json={"order_id": str(uuid.uuid4()), "amount_cents": 1000},
+            headers={
+                **tokens.write(),
+                "Idempotency-Key": str(uuid.uuid4()),
+                "traceparent": traceparent,
+            },
+        )
+        assert r.status_code == 202, r.text
     finally:
         otel_context.detach(token)
     assert trace_id in await scalar(engine, "SELECT traceparent FROM payment_ops")
