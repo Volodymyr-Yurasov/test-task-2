@@ -5,9 +5,10 @@ import random
 from uuid import UUID, uuid4
 
 import structlog
-from opentelemetry import propagate, trace
+from opentelemetry import trace
 from shopflow_common.events.payments import PaymentCallbackV1
 from shopflow_common.outbox import add_event
+from shopflow_common.telemetry import stored_context, untraced
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -47,7 +48,10 @@ async def _emit(
 async def process_op(
     sessions: async_sessionmaker[AsyncSession], op_id: UUID, producer: str
 ) -> bool:
-    """Re-lock one pending op and apply it. False if another worker already took it."""
+    """Re-lock one pending op and apply it. False if another worker already took it.
+
+    Runs in the caller's trace context (process_batch resumes the queuing request's trace).
+    """
     async with sessions() as session, session.begin():
         op = (
             await session.execute(
@@ -58,11 +62,7 @@ async def process_op(
         ).scalar_one_or_none()
         if op is None:
             return False
-        # Resume the trace of the request that queued the op: the callback row emitted below
-        # captures this context, so the webhook and orders' handling of it join that trace.
-        parent = propagate.extract({"traceparent": op.traceparent} if op.traceparent else {})
-        with tracer.start_as_current_span(f"provider {op.op}", context=parent):
-            await _apply(session, op, producer)
+        await _apply(session, op, producer)
         return True
 
 
@@ -106,28 +106,31 @@ async def process_batch(
     Candidates are selected without holding locks; process_op re-locks each one with
     SKIP LOCKED, so several workers never double-apply an op.
     """
-    async with sessions() as session:
-        ids = (
-            (
+    # Polled 5x/s: the candidate query (and the chaos read) is untraced.
+    with untraced():
+        async with sessions() as session:
+            ops = (
                 await session.execute(
-                    select(PaymentOp.id)
+                    select(PaymentOp.id, PaymentOp.op, PaymentOp.traceparent)
                     .where(PaymentOp.state == "pending", PaymentOp.op.in_(("authorize", "capture")))
                     .order_by(PaymentOp.created_at)
                     .limit(batch)
                 )
-            )
-            .scalars()
-            .all()
-        )
-    if not ids:
-        return 0
-    cfg = await chaos.get()
+            ).all()
+        if not ops:
+            return 0
+        cfg = await chaos.get()
 
-    async def one(op_id: UUID) -> bool:
-        await asyncio.sleep(sample_latency_ms(cfg, rng) / 1000)
-        return await process_op(sessions, op_id, producer)
+    async def one(op_id: UUID, kind: str, traceparent: str | None) -> bool:
+        # Resume the trace of the request that queued the op: the provider latency and the
+        # callback row emitted by process_op (which captures this context) join that trace,
+        # and so do the webhook and orders' handling of it.
+        parent = stored_context({"traceparent": traceparent} if traceparent else {})
+        with tracer.start_as_current_span(f"provider {kind}", context=parent):
+            await asyncio.sleep(sample_latency_ms(cfg, rng) / 1000)
+            return await process_op(sessions, op_id, producer)
 
-    results = await asyncio.gather(*(one(i) for i in ids), return_exceptions=True)
+    results = await asyncio.gather(*(one(*op) for op in ops), return_exceptions=True)
     for r in results:
         if isinstance(r, BaseException):
             log.error("op_failed", exc_info=r)

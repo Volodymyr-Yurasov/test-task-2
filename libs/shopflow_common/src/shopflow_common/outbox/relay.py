@@ -6,7 +6,6 @@ from typing import Any
 
 import structlog
 from opentelemetry import context as otel_context
-from opentelemetry import propagate
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
@@ -14,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, a
 from shopflow_common import metrics
 from shopflow_common.outbox.models import OutboxRow
 from shopflow_common.outbox.sinks import PermanentDeliveryError, Sink
+from shopflow_common.telemetry import stored_context, untraced
 
 log = structlog.get_logger()
 
@@ -47,7 +47,7 @@ async def deliver(sink: Sink, row: OutboxRow) -> None:
     traceparent: consumers and callback receivers would no longer join the trace of the
     request that caused the event. A row without trace headers is sent as a fresh root.
     """
-    token = otel_context.attach(propagate.extract(row.headers or {}))
+    token = otel_context.attach(stored_context(row.headers))
     try:
         await sink.send(row)
     finally:
@@ -128,36 +128,41 @@ class OutboxRelay:
 
     async def run_once(self) -> int:
         """Publish one batch if leader. Returns the number of rows published."""
-        try:
-            if not await self._ensure_leader():
+        # Polling and bookkeeping are untraced (an idle relay polls 5x/s); each send runs
+        # under its row's stored context in deliver(), which does not inherit this.
+        with untraced():
+            try:
+                if not await self._ensure_leader():
+                    return 0
+            except Exception:  # noqa: BLE001
+                log.exception("outbox_leader_check_failed", service=self._service)
+                self._failures += 1
                 return 0
-        except Exception:  # noqa: BLE001
-            log.exception("outbox_leader_check_failed", service=self._service)
-            self._failures += 1
-            return 0
-        published = 0
-        async with self._sf() as session:
-            backlog = (await session.execute(_BACKLOG)).scalar_one()
-            metrics.OUTBOX_BACKLOG.labels(service=self._service).set(backlog)
-            rows = (await session.execute(_SELECT, {"limit": self._batch})).mappings().all()
-            await session.rollback()
-            for r in rows:
-                row = OutboxRow(**r)
-                try:
-                    await deliver(self._sinks[row.sink], row)
-                    failed = False
-                except PermanentDeliveryError:
-                    log.error("outbox_permanent_failure", id=row.id, sink=row.sink, exc_info=True)
-                    failed = True
-                except Exception:  # noqa: BLE001 - transient: stop batch, keep order
-                    self._failures += 1
-                    log.warning("outbox_send_failed", id=row.id, sink=row.sink, exc_info=True)
-                    break
-                await session.execute(_MARK, {"id": row.id, "failed": failed})
-                await session.commit()
-                self._failures = 0
-                published += 1
-        return published
+            published = 0
+            async with self._sf() as session:
+                backlog = (await session.execute(_BACKLOG)).scalar_one()
+                metrics.OUTBOX_BACKLOG.labels(service=self._service).set(backlog)
+                rows = (await session.execute(_SELECT, {"limit": self._batch})).mappings().all()
+                await session.rollback()
+                for r in rows:
+                    row = OutboxRow(**r)
+                    try:
+                        await deliver(self._sinks[row.sink], row)
+                        failed = False
+                    except PermanentDeliveryError:
+                        log.error(
+                            "outbox_permanent_failure", id=row.id, sink=row.sink, exc_info=True
+                        )
+                        failed = True
+                    except Exception:  # noqa: BLE001 - transient: stop batch, keep order
+                        self._failures += 1
+                        log.warning("outbox_send_failed", id=row.id, sink=row.sink, exc_info=True)
+                        break
+                    await session.execute(_MARK, {"id": row.id, "failed": failed})
+                    await session.commit()
+                    self._failures = 0
+                    published += 1
+            return published
 
     async def run(self) -> None:
         """Loop until cancelled. Errors in one iteration never kill the loop."""

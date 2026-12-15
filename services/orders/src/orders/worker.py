@@ -19,7 +19,7 @@ from shopflow_common.logging import configure_logging
 from shopflow_common.messaging.consumer import EventConsumer
 from shopflow_common.outbox import AmqpSink, OutboxRelay
 from shopflow_common.supervisor import supervise
-from shopflow_common.telemetry import setup_telemetry
+from shopflow_common.telemetry import setup_telemetry, untraced
 from shopflow_common.worker_http import serve_worker_http
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -38,8 +38,9 @@ async def prune_loop(
     store = IdempotencyStore(idempotency)
     while True:
         try:
-            async with sessions() as session, session.begin():
-                n = await store.prune(session, timedelta(hours=retention_hours))
+            with untraced():  # periodic housekeeping, not request work
+                async with sessions() as session, session.begin():
+                    n = await store.prune(session, timedelta(hours=retention_hours))
             log.info("idempotency_pruned", rows=n)
         except Exception:  # noqa: BLE001
             log.error("idempotency_prune_failed", exc_info=True)

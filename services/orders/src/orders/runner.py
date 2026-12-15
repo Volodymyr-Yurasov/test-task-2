@@ -21,9 +21,10 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import structlog
-from opentelemetry import propagate, trace
+from opentelemetry import trace
 from opentelemetry.context import Context
 from shopflow_common.metrics import SAGA_STEP_SECONDS
+from shopflow_common.telemetry import stored_context, untraced
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -100,17 +101,20 @@ class SagaRunner:
 
     async def claim(self) -> list[UUID]:
         now = self._clock()
-        async with self._sessions() as session, session.begin():
-            rows = await session.execute(
-                _CLAIM,
-                {
-                    "now": now,
-                    "lease_until": now + self._lease,
-                    "me": self.owner,
-                    "limit": self._batch,
-                },
-            )
-            return [r[0] for r in rows]
+        # The claim polls 5x/s: untraced, or every idle poll is a root trace. A claimed saga
+        # is processed (and traced) under its own stored traceparent in process().
+        with untraced():
+            async with self._sessions() as session, session.begin():
+                rows = await session.execute(
+                    _CLAIM,
+                    {
+                        "now": now,
+                        "lease_until": now + self._lease,
+                        "me": self.owner,
+                        "limit": self._batch,
+                    },
+                )
+                return [r[0] for r in rows]
 
     async def _process_safely(self, order_id: UUID) -> None:
         try:
@@ -142,7 +146,7 @@ class SagaRunner:
         row, order = await self._load(order_id)
         state = load_state(row.state)
         parent: Context | None = (
-            propagate.extract({"traceparent": row.traceparent}) if row.traceparent else None
+            stored_context({"traceparent": row.traceparent}) if row.traceparent else None
         )
         with tracer.start_as_current_span(f"saga {state.step.value}", context=parent) as span:
             span.set_attribute("order.id", str(order_id))

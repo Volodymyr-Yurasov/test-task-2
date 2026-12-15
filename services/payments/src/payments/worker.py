@@ -18,7 +18,7 @@ from shopflow_common.idempotency import IdempotencyStore
 from shopflow_common.logging import configure_logging
 from shopflow_common.outbox import AmqpSink, OutboxRelay, WebhookSink
 from shopflow_common.supervisor import supervise
-from shopflow_common.telemetry import setup_telemetry
+from shopflow_common.telemetry import setup_telemetry, untraced
 from shopflow_common.worker_http import serve_worker_http
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -36,8 +36,9 @@ async def prune_loop(
     store = IdempotencyStore(idempotency)
     while True:
         try:
-            async with sessions() as session, session.begin():
-                n = await store.prune(session, timedelta(hours=retention_hours))
+            with untraced():  # periodic housekeeping, not request work
+                async with sessions() as session, session.begin():
+                    n = await store.prune(session, timedelta(hours=retention_hours))
             log.info("idempotency_pruned", rows=n)
         except Exception:  # noqa: BLE001
             log.error("idempotency_prune_failed", exc_info=True)
@@ -48,7 +49,8 @@ async def refresh_chaos_loop(chaos: ChaosStore, interval: float) -> None:
     """Keeps ChaosStore.cached fresh for the webhook sink's synchronous duplicate-rate lookup."""
     while True:
         try:
-            await chaos.get()
+            with untraced():  # polled every second
+                await chaos.get()
         except Exception:  # noqa: BLE001
             log.error("chaos_refresh_failed", exc_info=True)
         await asyncio.sleep(interval)

@@ -49,3 +49,17 @@ def test_ready_times_out_slow_check() -> None:
     r = _client({"db": _slow}).get("/health/ready")
     assert r.status_code == 503
     assert r.json()["failed"] == ["db"]
+
+
+def test_ready_checks_run_untraced() -> None:
+    from opentelemetry.instrumentation.utils import is_instrumentation_enabled
+
+    seen: list[bool] = []
+
+    async def probe() -> None:
+        seen.append(is_instrumentation_enabled())
+
+    app = FastAPI()
+    app.include_router(health_router({"db": probe}))
+    assert TestClient(app).get("/health/ready").status_code == 200
+    assert seen == [False]  # probes every few seconds must not create root traces

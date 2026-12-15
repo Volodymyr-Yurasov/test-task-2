@@ -55,6 +55,7 @@ from shopflow_common.messaging.topology import (
     retry_queue,
 )
 from shopflow_common.outbox.relay import backoff_delay
+from shopflow_common.telemetry import untraced
 
 log = structlog.get_logger()
 
@@ -699,16 +700,19 @@ class EventConsumer:
         next_prune = loop.time()
         while True:
             await asyncio.sleep(self._sweep_interval)
-            try:
-                await self.sweep_gaps()
-            except Exception:  # noqa: BLE001 - DB/broker hiccup: try again next round
-                log.warning("consumer_gap_sweep_failed", service=self._service, exc_info=True)
-            if loop.time() >= next_prune:
+            with untraced():  # periodic housekeeping: no root trace per sweep
                 try:
-                    await self.prune_inbox(self._retention)
-                    next_prune = loop.time() + PRUNE_INTERVAL
-                except Exception:  # noqa: BLE001
-                    log.warning("consumer_inbox_prune_failed", service=self._service, exc_info=True)
+                    await self.sweep_gaps()
+                except Exception:  # noqa: BLE001 - DB/broker hiccup: try again next round
+                    log.warning("consumer_gap_sweep_failed", service=self._service, exc_info=True)
+                if loop.time() >= next_prune:
+                    try:
+                        await self.prune_inbox(self._retention)
+                        next_prune = loop.time() + PRUNE_INTERVAL
+                    except Exception:  # noqa: BLE001
+                        log.warning(
+                            "consumer_inbox_prune_failed", service=self._service, exc_info=True
+                        )
 
     # ---- main loop --------------------------------------------------------------------
 

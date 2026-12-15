@@ -8,6 +8,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from shopflow_common.telemetry import untraced
+
 Check = Callable[[], Awaitable[None]]
 
 
@@ -48,7 +50,9 @@ def health_router(checks: dict[str, Check], timeout: float = 2.0) -> APIRouter:
     @router.get("/health/ready")
     async def ready() -> JSONResponse:
         names = list(checks)
-        results = await asyncio.gather(*(_run(checks[n], timeout) for n in names))
+        # Probes run every few seconds: their DB/broker calls must not become root traces.
+        with untraced():
+            results = await asyncio.gather(*(_run(checks[n], timeout) for n in names))
         status = {n: ("ok" if r else "fail") for n, r in zip(names, results, strict=True)}
         failed = [n for n, r in zip(names, results, strict=True) if not r]
         if failed:

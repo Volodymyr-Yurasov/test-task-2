@@ -11,8 +11,11 @@ from typing import Any
 from uuid import UUID
 
 import structlog
+from opentelemetry import trace
+from opentelemetry.context import Context
 from shopflow_common.events.catalog import ReservationExpiredV1
 from shopflow_common.outbox import add_event
+from shopflow_common.telemetry import untraced
 from sqlalchemy import bindparam, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -21,6 +24,7 @@ from catalog.domain.allocation import InsufficientStock, Line, StockRow, allocat
 from catalog.domain.geo import GeoPoint
 
 log = structlog.get_logger(__name__)
+tracer = trace.get_tracer("catalog.reservations")
 
 type Delta = tuple[int, int]  # (d_available, d_reserved)
 
@@ -266,32 +270,43 @@ async def expire_due(
     """
     failed = failed if failed is not None else set()
     async with sessions() as session, session.begin():
-        rows = (
-            await session.execute(
-                text(
-                    "SELECT id, order_id FROM reservations WHERE status = 'held' "
-                    "AND expires_at < now() AND id <> ALL(:failed) "
-                    "ORDER BY expires_at LIMIT :n FOR UPDATE SKIP LOCKED"
-                ),
-                {"n": batch_size, "failed": list(failed)},
-            )
-        ).all()
+        with untraced():  # polled every few seconds; usually finds nothing
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT id, order_id FROM reservations WHERE status = 'held' "
+                        "AND expires_at < now() AND id <> ALL(:failed) "
+                        "ORDER BY expires_at LIMIT :n FOR UPDATE SKIP LOCKED"
+                    ),
+                    {"n": batch_size, "failed": list(failed)},
+                )
+            ).all()
         batch = [(r[0], r[1]) for r in rows]
         if not batch:
             return 0
+        # Real work: traced as its own root (the reservation.expired events join this trace).
+        with tracer.start_as_current_span(
+            "expire reservations", context=Context(), attributes={"reservations": len(batch)}
+        ):
+            return await _expire_batch(session, batch, failed)
+
+
+async def _expire_batch(
+    session: AsyncSession, batch: list[tuple[UUID, UUID]], failed: set[UUID]
+) -> int:
+    try:
+        async with session.begin_nested():
+            await _expire(session, batch)
+        return len(batch)
+    except Exception:  # noqa: BLE001 - isolate the offender(s) below
+        log.warning("expiry_batch_failed_isolating", size=len(batch), exc_info=True)
+    done = 0
+    for rid, order_id in batch:
         try:
             async with session.begin_nested():
-                await _expire(session, batch)
-            return len(batch)
-        except Exception:  # noqa: BLE001 - isolate the offender(s) below
-            log.warning("expiry_batch_failed_isolating", size=len(batch), exc_info=True)
-        done = 0
-        for rid, order_id in batch:
-            try:
-                async with session.begin_nested():
-                    await _expire(session, [(rid, order_id)])
-                done += 1
-            except Exception:  # noqa: BLE001
-                log.error("expiry_failed", reservation_id=str(rid), exc_info=True)
-                failed.add(rid)
-        return done
+                await _expire(session, [(rid, order_id)])
+            done += 1
+        except Exception:  # noqa: BLE001
+            log.error("expiry_failed", reservation_id=str(rid), exc_info=True)
+            failed.add(rid)
+    return done
