@@ -7,7 +7,7 @@ from shopflow_common.db import make_engine, session_factory
 from shopflow_common.health import db_check, health_router
 from shopflow_common.logging import configure_logging
 from shopflow_common.metrics import metrics_router
-from shopflow_common.telemetry import setup_telemetry
+from shopflow_common.telemetry import fastapi_telemetry, setup_telemetry
 
 from identity.api import auth, jwks, oauth
 from identity.domain.keys import Kek, KeyStore
@@ -37,7 +37,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await redis.aclose()
             await engine.dispose()
 
-    app = FastAPI(title="ShopFlow identity", lifespan=lifespan)
+    app = FastAPI(
+        title="ShopFlow identity",
+        lifespan=lifespan,
+        telemetry=fastapi_telemetry(settings.telemetry_enabled),
+    )
     app.state.settings = settings
     if settings.telemetry_enabled:
         setup_telemetry(app, settings.service_name, None)

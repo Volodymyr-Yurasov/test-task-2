@@ -10,7 +10,7 @@ from shopflow_common.auth.deps import install_verifier
 from shopflow_common.health import health_router
 from shopflow_common.logging import configure_logging
 from shopflow_common.metrics import metrics_router
-from shopflow_common.telemetry import setup_telemetry
+from shopflow_common.telemetry import fastapi_telemetry, setup_telemetry
 
 from gateway.api import aggregate, health, proxy
 from gateway.api.errors import install_error_handlers
@@ -80,7 +80,11 @@ def create_app(
             await token_http.aclose()
             await app.state.redis.aclose()
 
-    app = FastAPI(title="ShopFlow gateway", lifespan=lifespan)
+    app = FastAPI(
+        title="ShopFlow gateway",
+        lifespan=lifespan,
+        telemetry=fastapi_telemetry(settings.telemetry_enabled),
+    )
     app.state.settings = settings
     install_verifier(app, verifier or JwksVerifier(settings.jwks_url))
     install_error_handlers(app)

@@ -9,6 +9,7 @@ under `stored_context(...)` (or a fresh root span), which never inherits the sup
 from collections.abc import Mapping
 
 from fastapi import FastAPI
+from fastapi.telemetry import TelemetryConfig
 from opentelemetry import propagate, trace
 from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
@@ -31,6 +32,29 @@ EXCLUDED_URLS = "/health/,/metrics"
 
 # Context manager: no spans from any instrumentation (SQLAlchemy, httpx, aio-pika) inside.
 untraced = suppress_instrumentation
+
+# FastAPI's own (native) request telemetry, all of it off. FastAPI >= 0.168 switches it on by
+# itself as soon as the process-wide tracer/meter/logger provider is a real SDK one, so a
+# service built with telemetry disabled would still open server spans (parented on request
+# headers only) whenever anything else in the process installed a provider.
+NATIVE_TELEMETRY_OFF: TelemetryConfig = {
+    "tracing": False,
+    "metrics": False,
+    "logs": False,
+    "operation_spans": False,
+    "auto_configure": False,
+}
+
+
+def fastapi_telemetry(enabled: bool) -> TelemetryConfig | None:
+    """`FastAPI(telemetry=...)` for an api app whose service telemetry is `enabled` or not.
+
+    Disabled: no native FastAPI spans, metrics or logs at all, so `TELEMETRY_ENABLED=false`
+    really means no spans. Enabled: FastAPI's defaults, which stand down by themselves once
+    `setup_telemetry` adds the OpenTelemetry instrumentor's middleware (FastAPI detects it in
+    the built middleware stack), so the instrumentor stays the one source of server spans.
+    """
+    return None if enabled else NATIVE_TELEMETRY_OFF.copy()
 
 
 def stored_context(headers: Mapping[str, str] | None) -> Context:

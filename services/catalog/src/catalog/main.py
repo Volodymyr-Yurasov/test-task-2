@@ -8,7 +8,7 @@ from shopflow_common.db import make_engine, session_factory
 from shopflow_common.health import amqp_check, db_check, health_router
 from shopflow_common.logging import configure_logging
 from shopflow_common.metrics import metrics_router
-from shopflow_common.telemetry import setup_telemetry
+from shopflow_common.telemetry import fastapi_telemetry, setup_telemetry
 
 from catalog.api import internal, products
 from catalog.settings import Settings
@@ -30,7 +30,11 @@ def create_app(settings: Settings | None = None, verifier: JwksVerifier | None =
         finally:
             await engine.dispose()
 
-    app = FastAPI(title="ShopFlow catalog", lifespan=lifespan)
+    app = FastAPI(
+        title="ShopFlow catalog",
+        lifespan=lifespan,
+        telemetry=fastapi_telemetry(settings.telemetry_enabled),
+    )
     app.state.settings = settings
     install_verifier(app, verifier or JwksVerifier(settings.jwks_url))
     if settings.telemetry_enabled:

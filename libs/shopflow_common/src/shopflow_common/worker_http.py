@@ -14,6 +14,7 @@ from fastapi import FastAPI
 
 from shopflow_common.health import Check, health_router
 from shopflow_common.metrics import metrics_router
+from shopflow_common.telemetry import NATIVE_TELEMETRY_OFF
 
 
 def worker_app(checks: dict[str, Check]) -> FastAPI:
@@ -24,7 +25,7 @@ def worker_app(checks: dict[str, Check]) -> FastAPI:
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
-        telemetry={"tracing": False, "operation_spans": False},
+        telemetry=NATIVE_TELEMETRY_OFF.copy(),
     )
     app.include_router(health_router(checks))
     app.include_router(metrics_router())

@@ -10,7 +10,7 @@ from shopflow_common.health import amqp_check, db_check, health_router
 from shopflow_common.http.client import make_client
 from shopflow_common.logging import configure_logging
 from shopflow_common.metrics import metrics_router
-from shopflow_common.telemetry import setup_telemetry
+from shopflow_common.telemetry import fastapi_telemetry, setup_telemetry
 
 from orders.api import admin, callbacks, orders
 from orders.runner import Clock, utcnow
@@ -51,7 +51,11 @@ def create_app(
                 await app.state.catalog.aclose()
             await engine.dispose()
 
-    app = FastAPI(title="ShopFlow orders", lifespan=lifespan)
+    app = FastAPI(
+        title="ShopFlow orders",
+        lifespan=lifespan,
+        telemetry=fastapi_telemetry(settings.telemetry_enabled),
+    )
     app.state.settings = settings
     app.state.clock = clock
     install_verifier(app, verifier or JwksVerifier(settings.jwks_url))

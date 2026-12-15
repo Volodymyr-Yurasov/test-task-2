@@ -6,7 +6,10 @@ import uuid
 import httpx
 import pytest
 from opentelemetry import context as otel_context
-from opentelemetry import propagate
+from opentelemetry import propagate, trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from payments.processor import process_batch
 from payments_support import authorize, post, rows, running_app, scalar
 from shopflow_common.auth import ServiceTokenClient
@@ -147,6 +150,22 @@ async def test_callback_row_continues_the_trace_of_the_queuing_request(client, t
     assert await run_processor(app) == 1
     (row,) = await rows(engine, "SELECT headers FROM outbox WHERE sink = 'webhook'")
     assert row["headers"]["traceparent"].split("-")[1] == trace_id
+
+
+async def test_disabled_telemetry_opens_no_spans_even_with_a_global_provider(
+    client, tokens, monkeypatch
+):
+    # The app is built with TELEMETRY_ENABLED=false; another component's SDK provider in the
+    # same process (patched in, not installed: that is once per process) must not revive
+    # FastAPI's native request spans.
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
+    assert (await authorize(client, tokens)).status_code == 202
+    spans = exporter.get_finished_spans()
+    assert [s.name for s in spans if s.kind == trace.SpanKind.SERVER] == []
+    assert [s.name for s in spans if s.instrumentation_scope.name == "fastapi"] == []
 
 
 async def test_callback_signature_valid(client, tokens, app, engine):
