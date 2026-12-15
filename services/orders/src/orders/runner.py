@@ -143,7 +143,8 @@ class SagaRunner:
         return row, data
 
     async def process(self, order_id: UUID) -> None:
-        row, order = await self._load(order_id)
+        with untraced():  # only finds the stored traceparent; the step itself is traced below
+            row, order = await self._load(order_id)
         state = load_state(row.state)
         parent: Context | None = (
             stored_context({"traceparent": row.traceparent}) if row.traceparent else None

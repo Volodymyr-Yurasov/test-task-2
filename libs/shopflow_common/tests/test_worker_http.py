@@ -30,6 +30,33 @@ def test_worker_app_serves_metrics_and_health() -> None:
     assert 'outbox_backlog{service="worker-test"} 7.0' in body
 
 
+def test_worker_probes_and_scrapes_emit_no_spans(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import FastAPI
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
+
+    # Control: a plain FastAPI app traces natively under this provider...
+    control = FastAPI()
+    control.get("/health/live")(lambda: {"status": "ok"})
+    TestClient(control).get("/health/live")
+    assert exporter.get_finished_spans(), "FastAPI native tracing did not pick up the provider"
+    exporter.clear()
+
+    # ...the worker app (probes + /metrics only) must not, or every probe is a root trace.
+    client = TestClient(worker_app({"db": ok}))
+    client.get("/health/live")
+    client.get("/health/ready")
+    client.get("/metrics")
+    assert exporter.get_finished_spans() == ()
+
+
 async def test_worker_server_serves_over_http_and_keeps_signal_handlers() -> None:
     before = signal.getsignal(signal.SIGINT)
     server = worker_server({"db": ok}, port=0, host="127.0.0.1")

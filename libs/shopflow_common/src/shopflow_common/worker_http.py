@@ -17,7 +17,15 @@ from shopflow_common.metrics import metrics_router
 
 
 def worker_app(checks: dict[str, Check]) -> FastAPI:
-    app = FastAPI(title="worker", docs_url=None, redoc_url=None, openapi_url=None)
+    # Probes and scrapes only: FastAPI's native OpenTelemetry spans would turn every one
+    # into a root trace (api apps use the instrumentor with excluded URLs instead).
+    app = FastAPI(
+        title="worker",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        telemetry={"tracing": False, "operation_spans": False},
+    )
     app.include_router(health_router(checks))
     app.include_router(metrics_router())
     return app

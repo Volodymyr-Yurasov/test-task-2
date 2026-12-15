@@ -32,6 +32,7 @@ import aiormq.exceptions
 import structlog
 from aio_pika.abc import AbstractConnection, AbstractIncomingMessage
 from opentelemetry import propagate, trace
+from opentelemetry.context import Context
 from opentelemetry.propagators.textmap import Getter
 from opentelemetry.trace import SpanKind, Status, StatusCode
 from sqlalchemy import bindparam, text
@@ -275,7 +276,7 @@ class EventConsumer:
 
     @contextmanager
     def _span(self, name: str, headers: Mapping[str, Any], message_id: str) -> Iterator[Any]:
-        ctx = propagate.extract(headers, getter=_GETTER)
+        ctx = propagate.extract(headers, context=Context(), getter=_GETTER)
         tracer = trace.get_tracer("shopflow_common.messaging")
         with tracer.start_as_current_span(
             name,
@@ -465,7 +466,10 @@ class EventConsumer:
 
     async def _drain_safely(self, producer: str, aggregate_id: UUID) -> None:
         try:
-            await self.drain(producer, aggregate_id)
+            # Untraced lookups (usually nothing is parked); a parked event that is applied gets
+            # its own span from its stored headers (_span never inherits the suppression).
+            with untraced():
+                await self.drain(producer, aggregate_id)
         except Exception:  # noqa: BLE001 - rows stay parked; redelivery/sweeper retry it
             log.warning(
                 "consumer_drain_failed",
@@ -723,14 +727,17 @@ class EventConsumer:
             await channel.set_qos(prefetch_count=1)
             queue = await channel.get_queue(self._queue, ensure=True)  # passive declare
             log.info("consumer_started", service=self._service, queue=self._queue)
-            try:  # the gauge reflects the real DLQ size from startup, not from the first failure
-                await self._publisher.refresh_dlq_gauge(self._service)
-            except Exception:  # noqa: BLE001
-                log.warning("dlq_gauge_refresh_failed", service=self._service, exc_info=True)
-            try:  # recover parked successors stranded by a crash between ack and drain
-                await self.drain_all()
-            except Exception:  # noqa: BLE001
-                log.warning("consumer_startup_drain_failed", service=self._service, exc_info=True)
+            with untraced():  # startup housekeeping (runs on every reconnect)
+                try:  # the gauge reflects the real DLQ size from startup, not the first failure
+                    await self._publisher.refresh_dlq_gauge(self._service)
+                except Exception:  # noqa: BLE001
+                    log.warning("dlq_gauge_refresh_failed", service=self._service, exc_info=True)
+                try:  # recover parked successors stranded by a crash between ack and drain
+                    await self.drain_all()
+                except Exception:  # noqa: BLE001
+                    log.warning(
+                        "consumer_startup_drain_failed", service=self._service, exc_info=True
+                    )
             async with queue.iterator() as messages:
                 async for message in messages:
                     await self.handle(message)
