@@ -310,9 +310,11 @@ async def test_kill_orders_worker_with_call_in_flight_resumes(
     stack: Stack, user_token: User, http: httpx.AsyncClient, set_chaos: SetChaos, lap: Lap
 ) -> None:
     """3b: docker kill orders-worker while it holds the saga's lease and its authorize call
-    is in flight. Payments completes the orphaned call; after the dead owner's 60 s lease
-    expires the restarted worker re-runs AUTHORIZE with the same idempotency key and gets the
-    stored result: one authorization, one capture, one reservation."""
+    is in flight: lease expiry and takeover, no double effects. Payments completes the
+    orphaned call and its authorized callback (orders-api is still up) records the result,
+    but nothing moves the saga past AUTHORIZE until the dead owner's 60 s lease expires;
+    then the restarted worker takes the saga over and finishes it. One authorization, one
+    capture, one reservation."""
     product = stack.products["SKU-MONITOR"]
     await reset_stock(product, 10)
     await set_chaos(latency_p50_ms=KILL_LATENCY_MS, latency_p99_ms=KILL_LATENCY_MS)
@@ -334,6 +336,8 @@ async def test_kill_orders_worker_with_call_in_flight_resumes(
             "orders", "SELECT step, lease_owner, lease_until FROM sagas WHERE order_id = $1", oid
         )
         assert saga["step"] == "authorize" and saga["lease_owner"] == claimed["lease_owner"]
+        dead_lease_until = saga["lease_until"]
+        assert dead_lease_until is not None
         # The downstream call succeeds although nobody is left to record its result.
         await wait_for(
             lambda: db_val("payments", "SELECT count(*) FROM payments WHERE order_id = $1", oid),
@@ -351,6 +355,21 @@ async def test_kill_orders_worker_with_call_in_flight_resumes(
         "orders", "SELECT lease_owner, lease_until FROM sagas WHERE order_id = $1", oid
     )
     assert after["lease_owner"] is None  # released by the worker that finished it
+    # Takeover proof: the first step past AUTHORIZE (only a worker holding the lease runs
+    # one) started no earlier than the dead owner's lease ran out.
+    steps = await db_fetch(
+        "orders", "SELECT step, started_at FROM saga_steps WHERE order_id = $1 ORDER BY id", oid
+    )
+    first_after = next(s for s in steps if s["step"] not in ("reserve", "authorize"))
+    assert first_after["started_at"] >= dead_lease_until, (
+        dict(first_after),
+        dead_lease_until,
+        [s["step"] for s in steps],
+    )
+    lap(
+        f"takeover: {first_after['step']} started {first_after['started_at']:%H:%M:%S.%f}, "
+        f"dead lease until {dead_lease_until:%H:%M:%S.%f}"
+    )
     assert await stock_of(product) == StockLevel(9, 0)
 
 
