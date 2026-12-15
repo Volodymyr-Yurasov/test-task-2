@@ -12,6 +12,7 @@ from sqlalchemy import (
     Index,
     Integer,
     SmallInteger,
+    Text,
     func,
     text,
 )
@@ -84,6 +85,8 @@ class PaymentOp(Base):
     state: Mapped[str] = mapped_column(ENUM(*OP_STATES, name="payment_op_state", create_type=False))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # W3C traceparent of the request that queued the op; the processor resumes it.
+    traceparent: Mapped[str | None] = mapped_column(Text)
 
 
 class ChaosConfigRow(Base):

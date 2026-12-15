@@ -5,6 +5,8 @@ import uuid
 
 import httpx
 import pytest
+from opentelemetry import context as otel_context
+from opentelemetry import propagate
 from payments.processor import process_batch
 from payments_support import authorize, post, rows, scalar
 from shopflow_common.auth import ServiceTokenClient
@@ -115,6 +117,22 @@ async def test_processor_emits_signed_callback_row(client, tokens, app, engine):
         "amount_cents": 1234,
     }
     assert await scalar(engine, "SELECT state FROM payment_ops") == "done"
+
+
+async def test_callback_row_continues_the_trace_of_the_queuing_request(client, tokens, app, engine):
+    # The saga step calls authorize inside its trace; the processor runs much later, outside
+    # any request, and must emit the callback row in that same trace (spec: one saga trace).
+    trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+    ctx = propagate.extract({"traceparent": f"00-{trace_id}-00f067aa0ba902b7-01"})
+    token = otel_context.attach(ctx)
+    try:
+        assert (await authorize(client, tokens)).status_code == 202
+    finally:
+        otel_context.detach(token)
+    assert trace_id in await scalar(engine, "SELECT traceparent FROM payment_ops")
+    assert await run_processor(app) == 1
+    (row,) = await rows(engine, "SELECT headers FROM outbox WHERE sink = 'webhook'")
+    assert row["headers"]["traceparent"].split("-")[1] == trace_id
 
 
 async def test_callback_signature_valid(client, tokens, app, engine):

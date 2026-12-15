@@ -17,6 +17,7 @@ from shopflow_common.idempotency import (
     idempotency_context,
 )
 from shopflow_common.outbox import add_event
+from shopflow_common.outbox.writer import current_trace_headers
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -112,6 +113,7 @@ def _record_op(
             amount_cents=amount,
             state=state,
             processed_at=func.now() if state != "pending" else None,
+            traceparent=current_trace_headers().get("traceparent"),
         )
     )
 

@@ -5,6 +5,7 @@ import random
 from uuid import UUID, uuid4
 
 import structlog
+from opentelemetry import propagate, trace
 from shopflow_common.events.payments import PaymentCallbackV1
 from shopflow_common.outbox import add_event
 from sqlalchemy import func, select
@@ -17,6 +18,7 @@ from payments.domain.chaos import sample_latency_ms
 from payments.domain.payment import IllegalTransition
 
 log = structlog.get_logger("payments.processor")
+tracer = trace.get_tracer("payments.processor")
 
 
 async def _emit(
@@ -56,33 +58,39 @@ async def process_op(
         ).scalar_one_or_none()
         if op is None:
             return False
-        row = (
-            await session.execute(
-                select(PaymentRow).where(PaymentRow.id == op.payment_id).with_for_update()
-            )
-        ).scalar_one()
-        current = sm.Payment(row.status, row.amount_cents, row.captured_cents, row.refunded_cents)
-        try:
-            if op.op == "authorize":
-                new = sm.apply(current, sm.Authorize())
-                kind = "voided" if new.status == "voided" else "authorized"
-                amount = row.amount_cents
-            else:
-                new = sm.apply(current, sm.CaptureDone(op.amount_cents))
-                kind, amount = "captured", op.amount_cents
-            row.status, row.captured_cents = new.status, new.captured_cents
-            op.state = "done"
-        except IllegalTransition as exc:
-            # e.g. the payment was voided between the capture request and the processor.
-            log.warning(
-                "op_illegal", op=op.op, payment=str(row.id), status=row.status, code=exc.code
-            )
-            op.state = "failed"
-            kind, amount = "failed", op.amount_cents
-        row.updated_at = func.now()
-        op.processed_at = func.now()
-        await _emit(session, row, kind, amount, producer)
+        # Resume the trace of the request that queued the op: the callback row emitted below
+        # captures this context, so the webhook and orders' handling of it join that trace.
+        parent = propagate.extract({"traceparent": op.traceparent} if op.traceparent else {})
+        with tracer.start_as_current_span(f"provider {op.op}", context=parent):
+            await _apply(session, op, producer)
         return True
+
+
+async def _apply(session: AsyncSession, op: PaymentOp, producer: str) -> None:
+    row = (
+        await session.execute(
+            select(PaymentRow).where(PaymentRow.id == op.payment_id).with_for_update()
+        )
+    ).scalar_one()
+    current = sm.Payment(row.status, row.amount_cents, row.captured_cents, row.refunded_cents)
+    try:
+        if op.op == "authorize":
+            new = sm.apply(current, sm.Authorize())
+            kind = "voided" if new.status == "voided" else "authorized"
+            amount = row.amount_cents
+        else:
+            new = sm.apply(current, sm.CaptureDone(op.amount_cents))
+            kind, amount = "captured", op.amount_cents
+        row.status, row.captured_cents = new.status, new.captured_cents
+        op.state = "done"
+    except IllegalTransition as exc:
+        # e.g. the payment was voided between the capture request and the processor.
+        log.warning("op_illegal", op=op.op, payment=str(row.id), status=row.status, code=exc.code)
+        op.state = "failed"
+        kind, amount = "failed", op.amount_cents
+    row.updated_at = func.now()
+    op.processed_at = func.now()
+    await _emit(session, row, kind, amount, producer)
 
 
 async def process_batch(
