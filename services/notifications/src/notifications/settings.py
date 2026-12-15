@@ -2,7 +2,7 @@
 
 from urllib.parse import quote
 
-from shopflow_common.config import BaseServiceSettings, read_secret
+from shopflow_common.config import BaseServiceSettings, read_secret, service_amqp_url
 
 
 class Settings(BaseServiceSettings):
@@ -16,7 +16,4 @@ class Settings(BaseServiceSettings):
         return f"postgresql+asyncpg://notifications:{pw}@postgres:5432/notifications"
 
     def resolved_amqp_url(self) -> str:
-        if self.amqp_url:
-            return self.amqp_url
-        pw = quote(read_secret("rabbit_notifications_password"), safe="")
-        return f"amqp://notifications:{pw}@rabbitmq:5672/"
+        return self.amqp_url or service_amqp_url("notifications")

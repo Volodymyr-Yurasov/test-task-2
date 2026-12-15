@@ -2,7 +2,7 @@
 
 from urllib.parse import quote
 
-from shopflow_common.config import BaseServiceSettings, read_secret
+from shopflow_common.config import BaseServiceSettings, read_secret, service_amqp_url
 
 
 class Settings(BaseServiceSettings):
@@ -37,10 +37,7 @@ class Settings(BaseServiceSettings):
         return f"postgresql+asyncpg://orders:{pw}@postgres:5432/orders"
 
     def resolved_amqp_url(self) -> str:
-        if self.amqp_url:
-            return self.amqp_url
-        pw = quote(read_secret("rabbit_orders_password"), safe="")
-        return f"amqp://orders:{pw}@rabbitmq:5672/"
+        return self.amqp_url or service_amqp_url("orders")
 
     def resolved_hmac_key(self) -> bytes:
         return (self.hmac_key or read_secret("payments_hmac.key")).encode()

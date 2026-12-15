@@ -2,7 +2,7 @@
 
 from urllib.parse import quote
 
-from shopflow_common.config import BaseServiceSettings, read_secret
+from shopflow_common.config import BaseServiceSettings, read_secret, service_amqp_url
 
 
 class Settings(BaseServiceSettings):
@@ -25,7 +25,4 @@ class Settings(BaseServiceSettings):
 
     def resolved_amqp_url(self) -> str:
         """AMQP_URL if given (tests), else built from the rabbit_catalog_password secret."""
-        if self.amqp_url:
-            return self.amqp_url
-        pw = quote(read_secret("rabbit_catalog_password"), safe="")
-        return f"amqp://catalog:{pw}@rabbitmq:5672/"
+        return self.amqp_url or service_amqp_url("catalog")

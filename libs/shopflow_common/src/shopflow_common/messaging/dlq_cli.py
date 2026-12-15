@@ -14,21 +14,17 @@ import argparse
 import asyncio
 import json
 import sys
-from urllib.parse import quote
 
-from shopflow_common.config import BaseServiceSettings, read_secret
+from shopflow_common.config import BaseServiceSettings, service_amqp_url
 from shopflow_common.messaging import dlq
-
-BROKER_HOST = "rabbitmq:5672"  # the compose broker, as in every service's settings
 
 
 def secret_amqp_url(service: str) -> str | None:
     """amqp://<service>:<rabbit_<service>_password>@rabbitmq, or None without that secret."""
     try:
-        password = read_secret(f"rabbit_{service}_password")
+        return service_amqp_url(service)
     except OSError:
         return None
-    return f"amqp://{quote(service, safe='')}:{quote(password, safe='')}@{BROKER_HOST}/"
 
 
 def _parser() -> argparse.ArgumentParser:
