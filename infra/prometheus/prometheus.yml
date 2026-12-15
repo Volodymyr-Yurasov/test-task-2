@@ -2,21 +2,47 @@ global:
   scrape_interval: 15s
   evaluation_interval: 15s
 
+# One job per service. Every process is scraped: `api` processes serve /metrics on 8000,
+# `worker` processes (outbox relay, consumers, saga runner, sweepers) on 9100. The
+# `process` label tells them apart, e.g. outbox_backlog{job="orders",process="worker"}.
 scrape_configs:
   - job_name: prometheus
     static_configs:
       - targets: ["localhost:9090"]
 
-  # Service jobs are enabled as services are added to docker-compose.yml.
-  # - job_name: gateway
-  #   static_configs: [{ targets: ["gateway-api:8000"] }]
-  # - job_name: identity
-  #   static_configs: [{ targets: ["identity-api:8000"] }]
-  # - job_name: catalog
-  #   static_configs: [{ targets: ["catalog-api:8000"] }]
-  # - job_name: orders
-  #   static_configs: [{ targets: ["orders-api:8000", "orders-worker:9100"] }]
-  # - job_name: payments
-  #   static_configs: [{ targets: ["payments-api:8000", "payments-worker:9100"] }]
-  # - job_name: notifications
-  #   static_configs: [{ targets: ["notifications-api:8000", "notifications-worker:9100"] }]
+  - job_name: gateway
+    static_configs:
+      - targets: ["gateway-api:8000"]
+        labels: { process: api }
+
+  - job_name: identity
+    static_configs:
+      - targets: ["identity-api:8000"]
+        labels: { process: api }
+
+  - job_name: catalog
+    static_configs:
+      - targets: ["catalog-api:8000"]
+        labels: { process: api }
+      - targets: ["catalog-worker:9100"]
+        labels: { process: worker }
+
+  - job_name: orders
+    static_configs:
+      - targets: ["orders-api:8000"]
+        labels: { process: api }
+      - targets: ["orders-worker:9100"]
+        labels: { process: worker }
+
+  - job_name: payments
+    static_configs:
+      - targets: ["payments-api:8000"]
+        labels: { process: api }
+      - targets: ["payments-worker:9100"]
+        labels: { process: worker }
+
+  # Worker-only service: no api process.
+  - job_name: notifications
+    static_configs:
+      - targets: ["notifications-worker:9100"]
+        labels: { process: worker }

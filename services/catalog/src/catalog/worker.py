@@ -11,10 +11,12 @@ from uuid import UUID
 
 import structlog
 from shopflow_common.db import make_engine, session_factory
+from shopflow_common.health import amqp_check, db_check
 from shopflow_common.idempotency import IdempotencyStore
 from shopflow_common.logging import configure_logging
 from shopflow_common.outbox import AmqpSink, OutboxRelay
 from shopflow_common.telemetry import setup_telemetry
+from shopflow_common.worker_http import serve_worker_http
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from catalog.db.models import idempotency
@@ -81,6 +83,13 @@ async def main(settings: Settings | None = None) -> None:
         loop.add_signal_handler(sig, stop.set)
 
     tasks = [
+        asyncio.create_task(
+            serve_worker_http(
+                {"db": db_check(engine), "broker": amqp_check(settings.resolved_amqp_url())},
+                settings.worker_http_port,
+            ),
+            name="worker-http",
+        ),
         asyncio.create_task(relay.run(), name="outbox-relay"),
         asyncio.create_task(
             sweeper_loop(sessions, settings.sweep_interval_seconds, settings.sweep_batch_size),
