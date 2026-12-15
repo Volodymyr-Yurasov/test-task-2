@@ -1,0 +1,2 @@
+# Files executed inside Linux containers must keep LF endings on Windows checkouts.
+*.sh text eol=lf
