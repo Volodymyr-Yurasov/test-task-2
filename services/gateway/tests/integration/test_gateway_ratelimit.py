@@ -5,6 +5,7 @@ import pytest
 from gateway.domain.ratelimit import hit
 from gateway.main import create_app
 from gateway.metrics import RATELIMIT_ERRORS
+from gateway.settings import RateLimitOverride
 from gateway_support import ORDER_BODY, UPSTREAMS, client_for, make_settings, verifier
 
 pytestmark = pytest.mark.integration
@@ -81,6 +82,39 @@ async def test_11th_post_orders_429(client, keys, mock):
     other = keys.auth()
     r = await client.post("/orders", json=ORDER_BODY, headers={**other, "Idempotency-Key": "k"})
     assert r.status_code == 202
+
+
+async def test_rate_limit_override_raises_limits_for_one_user_only(
+    redis_url, redis, keys, clock, mock
+):
+    route = mock.post(UPSTREAMS["orders"] + "/orders").respond(202, json={"id": "x"})
+    mock.get(UPSTREAMS["orders"] + "/orders").respond(200, json=[])
+    loader = str(uuid.uuid4())
+    settings = make_settings(redis_url).model_copy(
+        update={
+            "rate_limit_overrides": {
+                loader: RateLimitOverride(all=40, post_orders=25),
+            }
+        }
+    )
+    app = create_app(settings, verifier(keys), clock=clock)
+    loader_auth = keys.auth(loader)
+    other_auth = keys.auth()
+
+    async def post(auth: dict[str, str], key: str) -> int:
+        r = await c.post("/orders", json=ORDER_BODY, headers={**auth, "Idempotency-Key": key})
+        return r.status_code
+
+    async with app.router.lifespan_context(app), client_for(app) as c:
+        assert [await post(loader_auth, f"l{i}") for i in range(25)] == [202] * 25
+        assert await post(loader_auth, "l25") == 429  # its own post_orders override is 25
+        for _ in range(14):  # 26 requests so far; the all-routes override is 40
+            assert (await c.get("/orders", headers=loader_auth)).status_code == 200
+        assert (await c.get("/orders", headers=loader_auth)).status_code == 429
+        # Everyone else keeps the defaults (10 POST /orders per window).
+        assert [await post(other_auth, f"o{i}") for i in range(10)] == [202] * 10
+        assert await post(other_auth, "o10") == 429
+    assert route.call_count == 35
 
 
 async def test_429_has_retry_after_at_least_1(client, keys, mock):

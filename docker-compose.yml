@@ -471,6 +471,8 @@ services:
       RATE_LIMIT_ALL: ${RATE_LIMIT_ALL:-100}
       RATE_LIMIT_POST_ORDERS: ${RATE_LIMIT_POST_ORDERS:-10}
       RATE_WINDOW_SECONDS: ${RATE_WINDOW_SECONDS:-60}
+      # Per-user overrides (JSON keyed by user id), e.g. for the e2e load test; empty = none.
+      RATE_LIMIT_OVERRIDES: ${RATE_LIMIT_OVERRIDES:-}
     depends_on:
       redis:
         condition: service_healthy

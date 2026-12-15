@@ -52,19 +52,21 @@ async def anonymous(request: Request) -> None:
 
 async def user(request: Request) -> Claims:
     claims = await _require_user(request)
-    limit = request.app.state.settings.rate_limit_all
-    await enforce(request, [("all", f"rl:{claims.sub}:all", limit)])
+    s: Settings = request.app.state.settings
+    limit_all, _ = s.user_limits(claims.sub)
+    await enforce(request, [("all", f"rl:{claims.sub}:all", limit_all)])
     return claims
 
 
 async def order_writer(request: Request) -> Claims:
     claims = await _require_user(request)
     s: Settings = request.app.state.settings
+    limit_all, limit_post = s.user_limits(claims.sub)
     await enforce(
         request,
         [
-            ("all", f"rl:{claims.sub}:all", s.rate_limit_all),
-            ("post_orders", f"rl:{claims.sub}:post_orders", s.rate_limit_post_orders),
+            ("all", f"rl:{claims.sub}:all", limit_all),
+            ("post_orders", f"rl:{claims.sub}:post_orders", limit_post),
         ],
     )
     return claims
