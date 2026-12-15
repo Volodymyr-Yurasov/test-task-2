@@ -81,6 +81,8 @@ async def main(settings: Settings | None = None) -> int:
         token_client,
         duplicate_rate=lambda: chaos.cached.duplicate_callback_rate,
     )
+    # One independent lane per sink: a broker outage holding back payment.refunded events
+    # never stalls the payment callbacks to orders (and a dead orders-api never stalls events).
     relay = OutboxRelay({"amqp": amqp, "webhook": webhook}, sessions, service=settings.service_name)
 
     log.info("payments_worker_started")

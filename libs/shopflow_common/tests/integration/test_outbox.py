@@ -274,6 +274,102 @@ async def test_permanent_failure_marks_failed_and_continues(session_maker: SM) -
     assert all(r[2] is not None for r in rows)
 
 
+class _Down:
+    """A sink that is unreachable: every send fails transiently (or hangs, if `hang`)."""
+
+    def __init__(self, hang: bool = False) -> None:
+        self.hang = hang
+        self.attempts = 0
+
+    async def send(self, row: OutboxRow) -> None:
+        self.attempts += 1
+        if self.hang:
+            await asyncio.Event().wait()
+        raise ConnectionError("broker down")
+
+
+async def _unpublished(sm: SM) -> dict[str, int]:
+    async with sm() as s:
+        rows = (
+            await s.execute(
+                text("SELECT sink, count(*) FROM outbox WHERE published_at IS NULL GROUP BY sink")
+            )
+        ).all()
+    return {sink: n for sink, n in rows}
+
+
+async def test_failing_sink_does_not_hold_back_another_sinks_rows(session_maker: SM) -> None:
+    """Head-of-line regression: an AMQP row queued while the broker is down must not block a
+    LATER webhook row (payments: a refund event must never stall payment callbacks)."""
+    await _add(session_maker)  # amqp, id 1
+    await _add(session_maker, sink="webhook")  # id 2, behind the stuck amqp row
+    down, webhook = _Down(), _Stub(permanent_for=None)
+    relay = OutboxRelay({"amqp": down, "webhook": webhook}, session_maker, service="payments")
+    try:
+        assert await relay.run_once() == 1
+        assert len(webhook.sent) == 1 and down.attempts == 1
+        assert await _unpublished(session_maker) == {"amqp": 1}
+        # The backlog gauge stays service-wide (all sinks), as before.
+        assert metrics.OUTBOX_BACKLOG.labels(service="payments")._value.get() == 2
+    finally:
+        await relay.close()
+
+
+async def test_hanging_sink_does_not_delay_another_sink_in_run(session_maker: SM) -> None:
+    """In the running loop each sink is its own task: a send that never returns (a broker
+    connect stuck in its timeout) does not delay the other sink at all."""
+    await _add(session_maker)  # amqp
+    await _add(session_maker, sink="webhook")
+    down, webhook = _Down(hang=True), _Stub(permanent_for=None)
+    relay = OutboxRelay(
+        {"amqp": down, "webhook": webhook}, session_maker, service="payments", poll_interval=0.05
+    )
+    task = asyncio.create_task(relay.run())
+    try:
+        for _ in range(100):
+            if webhook.sent:
+                break
+            await asyncio.sleep(0.05)
+        assert len(webhook.sent) == 1
+        await _add(session_maker, sink="webhook")  # keeps flowing while amqp hangs
+        for _ in range(100):
+            if len(webhook.sent) == 2:
+                break
+            await asyncio.sleep(0.05)
+        assert len(webhook.sent) == 2
+        assert down.attempts == 1  # still stuck in its first send
+        assert await _unpublished(session_maker) == {"amqp": 1}
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await relay.close()
+
+
+async def test_each_sink_has_its_own_leader(session_maker: SM) -> None:
+    """Leadership is per (service, sink): two relays of one service may lead different sinks,
+    and a sink is never relayed by two leaders at once."""
+    amqp_only = OutboxRelay({"amqp": _Stub(None)}, session_maker, service="payments")
+    webhook_only = OutboxRelay({"webhook": _Stub(None)}, session_maker, service="payments")
+    both = OutboxRelay(
+        {"amqp": _Stub(None), "webhook": _Stub(None)}, session_maker, service="payments"
+    )
+    try:
+        await _add(session_maker)
+        await _add(session_maker, sink="webhook")
+        assert await amqp_only.run_once() == 1
+        assert await webhook_only.run_once() == 1  # not blocked by the amqp leader
+        await _add(session_maker)
+        await _add(session_maker, sink="webhook")
+        assert await both.run_once() == 0  # both lanes are led elsewhere
+        assert not both.is_leader
+        await amqp_only.close()
+        assert await both.run_once() == 1  # took over amqp only
+        assert await webhook_only.run_once() == 1
+    finally:
+        for r in (amqp_only, webhook_only, both):
+            await r.close()
+
+
 async def test_unroutable_message_is_counted_and_send_succeeds(rabbit: Rabbit) -> None:
     key = f"nobody.listens.{uuid.uuid4().hex}.v1"
     row = OutboxRow(

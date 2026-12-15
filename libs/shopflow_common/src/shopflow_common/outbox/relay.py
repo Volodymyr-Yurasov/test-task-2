@@ -1,4 +1,15 @@
-"""Outbox relay: leader-elected, strictly ordered, at-least-once delivery."""
+"""Outbox relay: leader-elected, strictly ordered per sink, at-least-once delivery.
+
+A service may publish to several sinks (payments: AMQP events AND signed webhooks to orders).
+Each sink is an independent lane: its own `WHERE sink = :sink ORDER BY id` stream, its own
+advisory-lock leader, its own backoff and its own loop. A sink that is down (the broker, the
+webhook receiver) therefore never holds back rows of another sink.
+
+That loses no ordering guarantee: `aggregate_seq` is counted per (aggregate_id, sink) by
+`add_event`, and every receiver reads exactly one sink's stream (AMQP consumers track their
+position per (producer, aggregate); the webhook receiver deduplicates by callback id), so
+nothing depends on the relative order of two sinks' rows.
+"""
 
 import asyncio
 import hashlib
@@ -21,15 +32,16 @@ MAX_BACKOFF = 5.0
 
 _SELECT = text(
     "SELECT id, message_id, aggregate_id, aggregate_seq, routing_key, body, headers, sink, "
-    "created_at FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT :limit"
+    "created_at FROM outbox WHERE published_at IS NULL AND sink = :sink ORDER BY id LIMIT :limit"
 )
 _MARK = text("UPDATE outbox SET published_at = now(), failed = :failed WHERE id = :id")
+# Service-wide (all sinks): the outbox_backlog{service} gauge keeps its meaning.
 _BACKLOG = text("SELECT count(*) FROM outbox WHERE published_at IS NULL")
 
 
-def lock_key(service: str) -> int:
-    """Stable signed 64-bit advisory lock key for a service name."""
-    return int.from_bytes(hashlib.sha256(service.encode()).digest()[:8], "big", signed=True)
+def lock_key(name: str) -> int:
+    """Stable signed 64-bit advisory lock key for a name (a lane uses "service:sink")."""
+    return int.from_bytes(hashlib.sha256(name.encode()).digest()[:8], "big", signed=True)
 
 
 def backoff_delay(failures: int, base: float = 0.2) -> float:
@@ -54,22 +66,26 @@ async def deliver(sink: Sink, row: OutboxRow) -> None:
         otel_context.detach(token)
 
 
-class OutboxRelay:
+class _Lane:
+    """One sink's stream: leader lock, ordered batches, backoff."""
+
     def __init__(
         self,
-        sinks: dict[str, Sink],
+        name: str,
+        sink: Sink,
         session_factory: async_sessionmaker[AsyncSession],
         *,
         service: str,
-        batch: int = 100,
-        poll_interval: float = 0.2,
+        batch: int,
+        poll_interval: float,
     ) -> None:
-        self._sinks = sinks
+        self.name = name
+        self._sink = sink
         self._sf = session_factory
         self._service = service
         self._batch = batch
         self._poll = poll_interval
-        self._key = lock_key(service)
+        self._key = lock_key(f"{service}:{name}")
         self._lock_conn: AsyncConnection | None = None
         self._failures = 0
 
@@ -88,7 +104,7 @@ class OutboxRelay:
                 await self._lock_conn.execute(text("SELECT 1"))
                 return True
             except Exception:  # noqa: BLE001
-                log.warning("outbox_leadership_lost", service=self._service)
+                log.warning("outbox_leadership_lost", service=self._service, sink=self.name)
                 await self._drop_lock_conn()
         conn = await (await self._engine()).connect()
         try:
@@ -104,7 +120,7 @@ class OutboxRelay:
             await conn.close()
             return False
         self._lock_conn = conn
-        log.info("outbox_leadership_acquired", service=self._service)
+        log.info("outbox_leadership_acquired", service=self._service, sink=self.name)
         return True
 
     async def _drop_lock_conn(self) -> None:
@@ -127,7 +143,7 @@ class OutboxRelay:
         await self._drop_lock_conn()
 
     async def run_once(self) -> int:
-        """Publish one batch if leader. Returns the number of rows published."""
+        """Publish one batch of this sink's rows if leader. Returns the number published."""
         # Polling and bookkeeping are untraced (an idle relay polls 5x/s); each send runs
         # under its row's stored context in deliver(), which does not inherit this.
         with untraced():
@@ -135,26 +151,30 @@ class OutboxRelay:
                 if not await self._ensure_leader():
                     return 0
             except Exception:  # noqa: BLE001
-                log.exception("outbox_leader_check_failed", service=self._service)
+                log.exception("outbox_leader_check_failed", service=self._service, sink=self.name)
                 self._failures += 1
                 return 0
             published = 0
             async with self._sf() as session:
                 backlog = (await session.execute(_BACKLOG)).scalar_one()
                 metrics.OUTBOX_BACKLOG.labels(service=self._service).set(backlog)
-                rows = (await session.execute(_SELECT, {"limit": self._batch})).mappings().all()
+                rows = (
+                    (await session.execute(_SELECT, {"sink": self.name, "limit": self._batch}))
+                    .mappings()
+                    .all()
+                )
                 await session.rollback()
                 for r in rows:
                     row = OutboxRow(**r)
                     try:
-                        await deliver(self._sinks[row.sink], row)
+                        await deliver(self._sink, row)
                         failed = False
                     except PermanentDeliveryError:
                         log.error(
                             "outbox_permanent_failure", id=row.id, sink=row.sink, exc_info=True
                         )
                         failed = True
-                    except Exception:  # noqa: BLE001 - transient: stop batch, keep order
+                    except Exception:  # noqa: BLE001 - transient: stop this lane, keep order
                         self._failures += 1
                         log.warning("outbox_send_failed", id=row.id, sink=row.sink, exc_info=True)
                         break
@@ -172,7 +192,12 @@ class OutboxRelay:
                     n = await self.run_once()
                 except Exception as exc:  # noqa: BLE001 - CancelledError is not an Exception
                     self._failures += 1
-                    log.error("outbox_iteration_failed", service=self._service, exc_info=True)
+                    log.error(
+                        "outbox_iteration_failed",
+                        service=self._service,
+                        sink=self.name,
+                        exc_info=True,
+                    )
                     if isinstance(exc, DBAPIError | OSError):
                         # Possibly a dead connection: release leadership so it is re-acquired.
                         await self._drop_lock_conn()
@@ -184,3 +209,59 @@ class OutboxRelay:
                     await asyncio.sleep(self._poll)
         finally:
             await asyncio.shield(self.close())
+
+
+class OutboxRelay:
+    """Relays a service's outbox to its sinks, one independent lane per sink."""
+
+    def __init__(
+        self,
+        sinks: dict[str, Sink],
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        service: str,
+        batch: int = 100,
+        poll_interval: float = 0.2,
+    ) -> None:
+        if not sinks:
+            raise ValueError("OutboxRelay needs at least one sink")
+        self._lanes = [
+            _Lane(
+                name,
+                sink,
+                session_factory,
+                service=service,
+                batch=batch,
+                poll_interval=poll_interval,
+            )
+            for name, sink in sinks.items()
+        ]
+
+    @property
+    def is_leader(self) -> bool:
+        """True when this relay leads at least one sink lane."""
+        return any(lane.is_leader for lane in self._lanes)
+
+    async def close(self) -> None:
+        for lane in self._lanes:
+            await lane.close()
+
+    async def run_once(self) -> int:
+        """One batch per sink lane (each lane stops only at its OWN transient failure).
+
+        Returns the number of rows published across all sinks.
+        """
+        return sum([await lane.run_once() for lane in self._lanes])
+
+    async def run(self) -> None:
+        """Run every lane's loop concurrently until cancelled: a sink that is down or slow
+        never delays another sink's rows."""
+        tasks = [
+            asyncio.create_task(lane.run(), name=f"outbox-{lane.name}") for lane in self._lanes
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
