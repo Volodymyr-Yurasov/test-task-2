@@ -8,7 +8,7 @@ COPY pyproject.toml uv.lock ./
 COPY libs ./libs
 COPY services ./services
 # The uv cache mount keeps rebuilds fast (any source change invalidates the sync layer).
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-editable --package orders
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev --no-editable --package orders
 
 FROM python:3.12-slim AS runtime
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
