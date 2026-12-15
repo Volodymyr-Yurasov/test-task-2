@@ -49,7 +49,10 @@ def compose_env(name: str, default: str) -> str:
         for line in env_file.read_text().splitlines():
             key, sep, value = line.partition("=")
             if sep and key.strip() == name:
-                return value.strip()
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                    value = value[1:-1]  # compose strips surrounding quotes too
+                return value
     return default
 
 
@@ -86,6 +89,29 @@ LONG_RUNNING = (
     "notifications-worker",
 )
 OUTBOX_SERVICES = ("catalog", "orders", "payments")
+# The ShopFlow processes (no infra).
+APP_SERVICES = tuple(s for s in LONG_RUNNING if s.endswith(("-api", "-worker")))
+
+# ---------------------------------------------------------------------------------------
+# opt-in: these tests stop RabbitMQ, kill orders and recreate the gateway of the LIVE stack
+
+
+def e2e_selected(config: pytest.Config) -> bool:
+    """True for `-m e2e` (any marker expression selecting e2e) or SHOPFLOW_E2E=1."""
+    if os.environ.get("SHOPFLOW_E2E") == "1":
+        return True
+    expr = str(config.getoption("markexpr") or "")
+    return "e2e" in expr and "not e2e" not in expr
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if e2e_selected(config):
+        return
+    skip = pytest.mark.skip(reason="e2e drives the live stack: run with -m e2e or SHOPFLOW_E2E=1")
+    for item in items:
+        if item.get_closest_marker("e2e") is not None:
+            item.add_marker(skip)
+
 
 # ---------------------------------------------------------------------------------------
 # docker
@@ -127,6 +153,26 @@ def container_id(service: str) -> str:
     cid = docker(["compose", "ps", "-a", "-q", service]).stdout.strip().splitlines()
     assert cid, f"no container for compose service {service}"
     return cid[0]
+
+
+@asynccontextmanager
+async def killed(*services: str) -> AsyncIterator[list[str]]:
+    """`docker kill` the services' containers; ALWAYS `docker start` them again on exit.
+
+    Docker does not restart a killed `restart: unless-stopped` container by itself, so a
+    failing assertion inside the block must never leave it down for the following tests.
+    """
+    ids = [await asyncio.to_thread(container_id, s) for s in services]
+    try:
+        for cid in ids:
+            await adocker(["kill", cid])
+        for cid in ids:
+            running = await adocker(["inspect", cid, "--format", "{{.State.Running}}"])
+            assert running.stdout.strip() == "false", f"{cid} still running after docker kill"
+        yield ids
+    finally:
+        for cid in ids:
+            await adocker(["start", cid])
 
 
 def service_states() -> dict[str, tuple[str, str]]:
@@ -370,27 +416,48 @@ def _jwt_sub(token: str) -> str:
     return str(json.loads(base64.urlsafe_b64decode(payload))["sub"])
 
 
-_ops: dict[str, Any] = {}
+_tokens: dict[tuple[str, str], tuple[str, float]] = {}
 
 
-def ops_token() -> str:
-    """client_credentials token of the `ops` client (admin:dlq admin:saga admin:chaos)."""
-    if _ops.get("exp", 0) > time.monotonic() + 30:
-        return str(_ops["token"])
+def client_token(client_id: str, scope: str) -> str:
+    """client_credentials token from identity for one OAuth client (cached until near expiry)."""
+    cached = _tokens.get((client_id, scope))
+    if cached is not None and cached[1] > time.monotonic() + 30:
+        return cached[0]
     r = httpx.post(
         f"{IDENTITY}/oauth/token",
         data={
             "grant_type": "client_credentials",
-            "client_id": "ops",
-            "client_secret": (SECRETS / "client_ops_secret").read_text().strip(),
-            "scope": "admin:chaos admin:saga",
+            "client_id": client_id,
+            "client_secret": (SECRETS / f"client_{client_id}_secret").read_text().strip(),
+            "scope": scope,
         },
         timeout=10,
     )
     assert r.status_code == 200, r.text
     body = r.json()
-    _ops.update(token=body["access_token"], exp=time.monotonic() + float(body["expires_in"]))
-    return str(body["access_token"])
+    token = str(body["access_token"])
+    _tokens[(client_id, scope)] = (token, time.monotonic() + float(body["expires_in"]))
+    return token
+
+
+def ops_token() -> str:
+    """Token of the `ops` client (operator tooling: chaos and saga admin)."""
+    return client_token("ops", "admin:chaos admin:saga")
+
+
+def payments_writer_token() -> str:
+    """A payments:write token. The `orders` client is the only one holding that scope (it
+    drives the saga); scenario 4 uses it to issue a refund through the payments API."""
+    return client_token("orders", "payments:write")
+
+
+def restart_counts(services: Sequence[str]) -> dict[str, int]:
+    """Docker's RestartCount per compose service (restart-policy restarts, not manual ones)."""
+    return {
+        s: int(docker(["inspect", container_id(s), "--format", "{{.RestartCount}}"]).stdout)
+        for s in services
+    }
 
 
 async def place_order(
@@ -425,13 +492,19 @@ async def wait_order_final(
     """Wait until the order is CONFIRMED or CANCELLED AND its saga is terminal."""
 
     async def final() -> dict[str, Any] | None:
-        view = await get_order(client, user, order_id)
+        try:
+            view = await get_order(client, user, order_id)
+        except httpx.TransportError:
+            return None  # orders-api is down (a kill scenario) or restarting: keep waiting
         done = view["order"]["status"] in ("CONFIRMED", "CANCELLED")
         terminal = view["saga"]["status"] in ("COMPLETED", "CANCELLED")
         return view if done and terminal else None
 
     async def last() -> Any:
-        v = await get_order(client, user, order_id)
+        try:
+            v = await get_order(client, user, order_id)
+        except httpx.TransportError as exc:
+            return f"orders-api unreachable: {exc!r}"
         return {"order": v["order"]["status"], "saga": (v["saga"]["status"], v["saga"]["step"])}
 
     result: dict[str, Any] = await wait_for(
@@ -597,8 +670,16 @@ async def _healthy_stack_and_baseline_chaos(stack: Stack) -> AsyncIterator[None]
     try:
         yield
     finally:
+        # Chaos first, on its own: a stack that never recovers must not also leave chaos on.
+        # (payments-api may itself be down; its restart resets chaos to the env baseline.)
+        try:
+            await put_chaos(stack.chaos_baseline, stack.chaos_settle)
+            restored = True
+        except Exception:  # noqa: BLE001 - retried below once the stack is healthy again
+            restored = False
         await wait_stack_healthy()
-        await put_chaos(stack.chaos_baseline, stack.chaos_settle)
+        if not restored:
+            await put_chaos(stack.chaos_baseline, stack.chaos_settle)
 
 
 SetChaos = Callable[..., Awaitable[dict[str, Any]]]
@@ -635,7 +716,12 @@ LOAD_LIMITS = {"all": 10_000, "post_orders": 1_000}
 
 
 def _recreate_gateway(overrides: str) -> None:
-    """Recreate gateway-api with RATE_LIMIT_OVERRIDES=`overrides` (compose passthrough)."""
+    """Recreate gateway-api with RATE_LIMIT_OVERRIDES=`overrides` (compose passthrough).
+
+    The recreate interpolates docker-compose.yml from THIS process's environment plus the
+    repo's .env: values in .env are kept, but a variable that was only exported in the shell
+    that originally started the stack is lost (export it here too, or put it in .env).
+    """
     docker(
         ["compose", "up", "-d", "--no-deps", "--no-build", "--wait", "gateway-api"],
         env={"RATE_LIMIT_OVERRIDES": overrides},
@@ -643,25 +729,31 @@ def _recreate_gateway(overrides: str) -> None:
     )
 
 
+def _gateway_overrides() -> str:
+    return container_env("gateway-api").get("RATE_LIMIT_OVERRIDES", "")
+
+
 @pytest.fixture
 async def load_user() -> AsyncIterator[User]:
     """The dedicated load-test user, with its gateway limits raised through the
-    RATE_LIMIT_OVERRIDES env of gateway-api (only for this user; restored afterwards)."""
+    RATE_LIMIT_OVERRIDES env of gateway-api (only for this user; restored afterwards).
+
+    The value to restore is the CONFIGURED one (environment / .env, empty by default), not
+    what the container currently runs: a run that died before its restore leaves the override
+    on the container, and this restores it anyway.
+    """
     user = await ensure_user(LOAD_USER_EMAIL, LOAD_USER_PASSWORD)
-    original = (await asyncio.to_thread(container_env, "gateway-api")).get(
-        "RATE_LIMIT_OVERRIDES", ""
-    )
-    merged = json.loads(original) if original.strip() else {}
+    configured = compose_env("RATE_LIMIT_OVERRIDES", "")
+    merged = json.loads(configured) if configured.strip() else {}
     merged[user.id] = LOAD_LIMITS
     wanted = json.dumps(merged, separators=(",", ":"))
-    changed = wanted != original
-    if changed:
+    if await asyncio.to_thread(_gateway_overrides) != wanted:
         await asyncio.to_thread(_recreate_gateway, wanted)
     try:
         yield user
     finally:
-        if changed:
-            await asyncio.to_thread(_recreate_gateway, original)
+        if await asyncio.to_thread(_gateway_overrides) != configured:
+            await asyncio.to_thread(_recreate_gateway, configured)
 
 
 Lap = Callable[[str], None]
