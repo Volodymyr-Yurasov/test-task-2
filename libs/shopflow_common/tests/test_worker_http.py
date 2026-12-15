@@ -1,11 +1,12 @@
 import asyncio
 import signal
+import socket
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 from shopflow_common import metrics
-from shopflow_common.worker_http import worker_app, worker_server
+from shopflow_common.worker_http import serve_worker_http, worker_app, worker_server
 
 pytestmark = pytest.mark.unit
 
@@ -46,3 +47,16 @@ async def test_worker_server_serves_over_http_and_keeps_signal_handlers() -> Non
     finally:
         server.should_exit = True
         await asyncio.wait_for(task, 5)
+
+
+async def test_port_in_use_is_a_task_failure_not_a_process_exit() -> None:
+    # Hold the port with a listening socket so uvicorn's bind fails (it then calls sys.exit).
+    taken = socket.socket()
+    taken.bind(("127.0.0.1", 0))
+    taken.listen()
+    port = taken.getsockname()[1]
+    try:
+        with pytest.raises(RuntimeError, match="worker http failed to start"):
+            await asyncio.wait_for(serve_worker_http({"db": ok}, port, host="127.0.0.1"), 5)
+    finally:
+        taken.close()

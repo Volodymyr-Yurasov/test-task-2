@@ -44,5 +44,13 @@ def worker_server(checks: dict[str, Check], port: int, host: str = "0.0.0.0") ->
 
 
 async def serve_worker_http(checks: dict[str, Check], port: int, host: str = "0.0.0.0") -> None:
-    """Serve until cancelled (run it as one of the worker's tasks)."""
-    await worker_server(checks, port, host).serve()
+    """Serve until cancelled (run it as one of the worker's tasks).
+
+    uvicorn reports a startup failure (e.g. the port is taken) with sys.exit(), which would
+    escape asyncio.run() past the worker's supervision and cleanup; it is turned into an
+    ordinary exception so the supervisor sees a dead task and the worker exits non-zero.
+    """
+    try:
+        await worker_server(checks, port, host).serve()
+    except SystemExit as exc:
+        raise RuntimeError(f"worker http failed to start on {host}:{port}") from exc
