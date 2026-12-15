@@ -5,6 +5,8 @@ import hashlib
 from typing import Any
 
 import structlog
+from opentelemetry import context as otel_context
+from opentelemetry import propagate
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
@@ -35,6 +37,21 @@ def backoff_delay(failures: int, base: float = 0.2) -> float:
     if failures <= 0:
         return 0.0
     return float(min(MAX_BACKOFF, base * 2 ** (failures - 1)))
+
+
+async def deliver(sink: Sink, row: OutboxRow) -> None:
+    """Send the row inside the trace context stored with it (`add_event` captured it).
+
+    The relay runs outside any request, so without this the instrumented publish (aio-pika)
+    or webhook POST (httpx) would start a new root trace and overwrite the stored
+    traceparent: consumers and callback receivers would no longer join the trace of the
+    request that caused the event. A row without trace headers is sent as a fresh root.
+    """
+    token = otel_context.attach(propagate.extract(row.headers or {}))
+    try:
+        await sink.send(row)
+    finally:
+        otel_context.detach(token)
 
 
 class OutboxRelay:
@@ -127,8 +144,7 @@ class OutboxRelay:
             for r in rows:
                 row = OutboxRow(**r)
                 try:
-                    sink = self._sinks[row.sink]
-                    await sink.send(row)
+                    await deliver(self._sinks[row.sink], row)
                     failed = False
                 except PermanentDeliveryError:
                     log.error("outbox_permanent_failure", id=row.id, sink=row.sink, exc_info=True)
