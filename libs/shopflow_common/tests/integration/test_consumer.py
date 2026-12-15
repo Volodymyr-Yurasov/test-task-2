@@ -542,8 +542,18 @@ async def test_infrastructure_requeue_cap_counts_an_attempt(
     proxy, sm = proxied
     seen, handler = recorder()
     await start(service, {KEY: handler}, session_factory=sm, max_attempts=1, max_infra_requeues=2)
-    await publish(rabbit.url, envelope(uuid.uuid4(), 1))
-    await eventually(lambda: _len_is(seen, 1))
+    first = uuid.uuid4()
+    await publish(rabbit.url, envelope(first, 1))
+    # Cut only after the first message is committed: the handler having run is not enough,
+    # a cut inside its transaction would dead-letter that message instead of the one below.
+    await eventually(
+        lambda: _count_is(
+            sm,
+            "SELECT count(*) FROM inbox WHERE aggregate_id=:a AND status='processed'",
+            1,
+            a=first,
+        )
+    )
     await proxy.cut()
     try:
         body = envelope(uuid.uuid4(), 1)
