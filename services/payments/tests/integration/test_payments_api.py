@@ -8,7 +8,7 @@ import pytest
 from opentelemetry import context as otel_context
 from opentelemetry import propagate
 from payments.processor import process_batch
-from payments_support import authorize, post, rows, scalar
+from payments_support import authorize, post, rows, running_app, scalar
 from shopflow_common.auth import ServiceTokenClient
 from shopflow_common.http import hmac
 from shopflow_common.outbox import OutboxRelay, WebhookSink
@@ -356,6 +356,23 @@ async def test_chaos_admin_get_put_partial_and_validation(client, tokens):
         json={"error_rate": 0, "fail_authorize": False, "latency_p50_ms": 0, "latency_p99_ms": 0},
         headers=h,
     )
+
+
+async def test_api_start_resets_chaos_to_the_env_baseline(client, tokens, app, settings):
+    h = tokens.header("admin:chaos", sub="ops")
+    r = await client.put("/admin/chaos", json={"fail_authorize": True}, headers=h)
+    assert r.json()["fail_authorize"] is True  # runtime override in the shared row
+
+    # A (re)started api with CHAOS_ERROR_RATE=0.5 in its env: the env wins, the override is gone.
+    restarted = settings.model_copy(update={"chaos_error_rate": 0.5})
+    async with running_app(restarted, tokens) as app2:
+        transport = httpx.ASGITransport(app=app2)
+        async with httpx.AsyncClient(transport=transport, base_url="http://payments") as c2:
+            got = (await c2.get("/admin/chaos", headers=h)).json()
+    assert got["error_rate"] == 0.5 and got["fail_authorize"] is False
+    # Same row for every reader (the worker included): the first api's store sees it too.
+    assert (await app.state.chaos.get()).error_rate == 0.5
+    await app.state.chaos.update({"error_rate": 0.0})
 
 
 async def test_capture_of_voided_between_request_and_processor_emits_failed(

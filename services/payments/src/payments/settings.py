@@ -16,7 +16,8 @@ class Settings(BaseServiceSettings):
     hmac_key: str = ""
     telemetry_enabled: bool = True
 
-    # Chaos defaults (env); PUT /admin/chaos overrides them at runtime in the DB.
+    # Chaos baseline (env): written to the DB on every api start; PUT /admin/chaos overrides
+    # it at runtime until the next api start.
     chaos_latency_p50_ms: float = 0.0
     chaos_latency_p99_ms: float = 0.0
     chaos_error_rate: float = 0.0

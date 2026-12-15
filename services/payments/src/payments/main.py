@@ -28,6 +28,8 @@ def create_app(settings: Settings | None = None, verifier: JwksVerifier | None =
         app.state.chaos = ChaosStore(
             app.state.sessions, settings.chaos_defaults(), settings.chaos_cache_ttl_seconds
         )
+        # The CHAOS_* env is the baseline on every start (else it only seeds an empty row).
+        await app.state.chaos.apply_defaults()
         if settings.telemetry_enabled:
             setup_telemetry(None, settings.service_name, engine)
         try:
