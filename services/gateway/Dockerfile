@@ -7,13 +7,17 @@ WORKDIR /src
 COPY pyproject.toml uv.lock ./
 COPY libs ./libs
 COPY services ./services
-RUN uv sync --frozen --no-dev --no-editable --package gateway
+# The uv cache mount keeps rebuilds fast (any source change invalidates the sync layer).
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --no-editable --package gateway
 
 FROM python:3.12-slim AS runtime
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 COPY --from=builder /opt/venv /opt/venv
 WORKDIR /app
-USER 10001
+# Unprivileged runtime user "app" (uid/gid 10001); numeric USER so runtimes can verify non-root.
+RUN groupadd --system --gid 10001 app \
+ && useradd --system --uid 10001 --gid app --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin app
+USER 10001:10001
 EXPOSE 8000
 # The gateway is stateless (Redis holds the rate-limit windows and the product cache), so
 # replicas can be added freely; breakers are per replica by design.

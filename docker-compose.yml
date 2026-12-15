@@ -46,7 +46,7 @@ services:
     volumes:
       - redis-data:/data
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${SHOPFLOW_REDIS_PORT:-6379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -427,7 +427,7 @@ services:
     secrets:
       - client_gateway_secret   # service token: payments:read, catalog:read (aggregation)
     ports:
-      - "8000:8000"
+      - "${SHOPFLOW_GATEWAY_PORT:-8000}:8000"
     healthcheck:
       test:
         - CMD
